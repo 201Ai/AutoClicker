@@ -1,0 +1,14 @@
+# 个人配置文件（含你的点位方案和快捷键设置）
+profiles.json
+settings.json
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 打包中间产物
+build/
+*.spec
+
+# 打包输出目录（体积大，下载源码自己打包即可）
+AutoClicker/
