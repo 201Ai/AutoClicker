@@ -1,6 +1,9 @@
 # 个人配置文件（含你的点位方案和快捷键设置）
 profiles.json
 settings.json
+backups/
+autoclicker.log*
+.ac-*
 
 # Python 虚拟环境和缓存
 .venv/

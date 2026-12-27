@@ -1,161 +1,167 @@
-"""
-多方案连点器
-功能：固定点位连点 / 跟随鼠标连点、多方案管理、快捷键切换
-"""
-import tkinter as tk
-from tkinter import ttk, messagebox
-import pyautogui
-import threading
-import time
-import json
+"""Windows 多方案连点器。UI 与配置只在 Tk 主线程访问。"""
+import logging
+from logging.handlers import RotatingFileHandler
 import os
+from pathlib import Path
+import queue
+import re
 import sys
-import keyboard
+import tempfile
+import time
+import tkinter as tk
+from tkinter import messagebox, simpledialog, ttk
+
+import windows_input as win
+from runner import Halt, Runner, Task, visible
+from storage import DEFAULT_KEYS, MAX_INTERVAL, MAX_LOOP, VERSION, Store, options, parameters
+
+win.dpi_aware()
+import pyautogui
 
 pyautogui.PAUSE = 0
-
-if getattr(sys, "frozen", False):
-    BASE_DIR = os.path.dirname(sys.executable)
-else:
-    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_FILE = os.path.join(BASE_DIR, "profiles.json")
-SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
-
-
-class ClickerModel:
-    def __init__(self):
-        self.profiles = {}
-        self.current_profile = None
-        self.running = False
-        self.stop_flag = False
-        self.load()
-
-    def load(self):
-        try:
-            if os.path.exists(CONFIG_FILE):
-                with open(CONFIG_FILE, "r") as f:
-                    self.profiles = json.load(f)
-        except:
-            self.profiles = {}
-
-    def save(self):
-        with open(CONFIG_FILE, "w") as f:
-            json.dump(self.profiles, f)
-
-
-def load_settings():
-    try:
-        if os.path.exists(SETTINGS_FILE):
-            with open(SETTINGS_FILE, "r") as f:
-                return json.load(f)
-    except:
-        pass
-    return {}
-
-
-def save_settings(geo_str, mode, current_profile, **kwargs):
-    try:
-        data = {"geo": geo_str, "mode": mode, "current_profile": current_profile}
-        data.update(kwargs)
-        with open(SETTINGS_FILE, "w") as f:
-            json.dump(data, f)
-    except:
-        pass
-
-
+BASE_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 LABEL_WIDTH = 18
-MAX_INTERVAL = 9999
-MAX_LOOP = 99999
+
+
+def click(point, button, event):
+    try:
+        # Do not turn a hotkey's held modifiers into Ctrl/Alt/Shift-clicks.
+        deadline = time.monotonic() + 1
+        while any(win.user.GetAsyncKeyState(vk) & 0x8000 for vk in (16, 17, 18, 91, 92)):
+            if event.wait(0.01):
+                return
+            if time.monotonic() >= deadline:
+                raise Halt("修饰键未松开，已停止")
+        if point is not None:
+            pyautogui.moveTo(*point)
+            if tuple(pyautogui.position()) != point:
+                raise Halt("未能定位鼠标，已停止")
+        if not event.is_set():
+            pyautogui.click(button=button)
+    except pyautogui.FailSafeException:
+        raise Halt("触发屏幕角落保护，已停止") from None
+
+
+def show_key(key):
+    return "+".join(k.capitalize() for k in key.split("+"))
+
+
+def parse_fields(interval, loops, button):
+    if not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", interval.strip()):
+        raise ValueError("请填写有效的秒数")
+    if not re.fullmatch(r"[0-9]{1,5}", loops.strip()):
+        raise ValueError("次数须为 0 至 99999 的整数")
+    return parameters(float(interval), int(loops), button)
+
+
+def window_geometry(geo, layout, minimum):
+    match = re.fullmatch(r"(\d{1,5})x(\d{1,5})\+?(-?\d{1,6})\+(-?\d{1,6})", geo)
+    if match:
+        w, h, x, y = map(int, match.groups())
+        for left, top, right, bottom, *_ in layout:
+            if left <= x < right and top <= y < bottom:
+                w, h = max(w, minimum[0]), max(h, minimum[1])
+                w, h = min(w, right-left-16), min(h, bottom-top-70)
+                x = max(left, min(x, right-w-16))
+                y = max(top, min(y, bottom-h-70))
+                return f"{w}x{h}+{x}+{y}"
+    return f"{minimum[0]}x{minimum[1]}"
 
 
 class AutoClickerApp:
-    def __init__(self):
-        self.model = ClickerModel()
-        self._clamping = False
-        self.root = tk.Tk()
-        self.root.title("连点器")
-        self.root.minsize(580, 530)
-        self.root.attributes("-topmost", True)
-
-        saved_settings = load_settings()
-        saved_geo = saved_settings.get("geo", "")
-        if saved_geo and "x" in saved_geo:
-            self.root.geometry(saved_geo)
-        else:
-            self.root.geometry("630x680")
-            self.root.update_idletasks()
-            w, h = self.root.winfo_width(), self.root.winfo_height()
-            sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-            self.root.geometry(f"+{(sw-w)//2}+{(sh-h)//2}")
-
-        self.f2_key = saved_settings.get("f2_hotkey", "f2")
-        self.f4_key = saved_settings.get("f4_hotkey", "f4")
-        self._setup_hotkeys(saved_settings)
+    def __init__(self, root, folder=BASE_DIR, hotkeys=win.Hotkeys, action=click):
+        self.root = root
+        self.root.withdraw()
+        self.root.title(f"连点器  v{VERSION}")
+        self.root.report_callback_exception = self._error
+        self.runner = Runner(action, win.monitors)
+        self.closing = self.minimized = self.modal = False
+        self.revision = None
+        self.poll_id = None
+        self.ignore_before = 0
+        self.panic_until = 0
+        self.current = ""
+        self.mode = "fixed"
+        self.profile_store = Store(folder, "profiles")
+        self.settings_store = Store(folder, "settings")
+        self.profiles = self._load(self.profile_store)
+        self.settings = self._load(self.settings_store)
+        self.keys = {k: self.settings[k] for k in DEFAULT_KEYS}
+        self.mode = self.settings.get("mode", "fixed")
+        name = self.settings.get("current_profile")
+        self.current = name if name in self.profiles else next(iter(self.profiles), "")
         self._build_ui()
-        self._refresh_profile_list()
-        self._restore_session(saved_settings)
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self._hotkeys_active = True
-        self.root.bind("<Unmap>", self._on_unmap)
-        self.root.bind("<Map>", self._on_map)
+        self._refresh()
+        self.root.update_idletasks()
+        size = (max(640, root.winfo_reqwidth()), max(710, root.winfo_reqheight()))
+        root.minsize(*size)
+        root.geometry(window_geometry(self.settings.get("geo", ""), win.monitors(), size))
+        root.attributes("-topmost", self.topmost.get())
+        self.events = queue.SimpleQueue()
+        self.hotkeys = hotkeys(self.events.put, self._emergency)
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+        root.bind("<Unmap>", self._unmap)
+        root.bind("<Map>", self._map)
+        root.deiconify()
+        self._bind()
+        self._poll()
 
-    def _setup_hotkeys(self, settings=None):
-        """注册或重注册 F2 和 F4 热键"""
-        if settings is None:
-            settings = load_settings()
+    def _emergency(self):
+        self.panic_until = self.ignore_before = time.monotonic() + 0.35
+        self.runner.stop("已紧急停止")
 
-        # 先注销旧热键
-        for attr in ("_f2_hid", "_f4_hid"):
-            hid = getattr(self, attr, None)
-            if hid is not None:
+    def _error(self, kind, error, trace):
+        self.runner.stop("程序异常，已停止")
+        logging.error("界面异常", exc_info=(kind, error, trace))
+        if not self.closing:
+            self._status("操作失败，请查看日志", "red")
+
+    def _load(self, store):
+        try:
+            return store.load()
+        except (ValueError, OSError, RecursionError) as exc:
+            logging.warning("无法读取 %s", store.path.name, exc_info=True)
+            for backup in store.history():
                 try:
-                    keyboard.remove_hotkey(hid)
-                except:
-                    pass
+                    store.parse(backup.read_bytes())
+                except (OSError, ValueError, RecursionError):
+                    continue
+                if messagebox.askyesno("恢复配置", f"{store.path.name} 无法读取。\n"
+                                       f"保留原件并恢复最近的有效备份 {backup.name}？"):
+                    return store.recover(backup)
+                break
+            raise ValueError(f"{store.path.name} 读取失败，未覆盖原文件。请检查 backups 目录。") from exc
 
-        f2_key = settings.get("f2_hotkey", "f2")
-        f4_key = settings.get("f4_hotkey", "f4")
-        self.f2_key = f2_key
-        self.f4_key = f4_key
+    def _status(self, text, color="#225c96"):
+        self.status_label.config(text=text, foreground=color)
 
+    def _save(self, store, data):
         try:
-            self._f2_hid = keyboard.add_hotkey(f2_key, self._capture_point, suppress=True)
-        except:
-            self._f2_hid = None
+            store.save(data)
+            return True
+        except (OSError, ValueError) as exc:
+            logging.warning("无法保存 %s", store.path.name, exc_info=True)
+            self._status("保存失败，请检查文件和权限", "red")
+            if not self.closing:
+                self._dialog(messagebox.showerror, "保存失败", f"{store.path.name}\n{exc}")
+            return False
+
+    def _settings(self):
+        geo = self.settings.get("geo", "")
+        if self.root.state() == "normal":
+            geo = self.root.geometry()
+        return {**self.settings, **self.keys, "geo": geo, "mode": self.mode,
+                "current_profile": self.current, "topmost": self.topmost.get()}
+
+    def _dialog(self, fn, *args, **kwargs):
+        self.modal = True
+        self._bind()
         try:
-            self._f4_hid = keyboard.add_hotkey(f4_key, self._toggle_clicking, suppress=True)
-        except:
-            self._f4_hid = None
-
-        # 同步按钮显示
-        if hasattr(self, "f2_btn"):
-            self.f2_btn.config(text=self._format_key(f2_key))
-        if hasattr(self, "f4_btn"):
-            self.f4_btn.config(text=self._format_key(f4_key))
-        if hasattr(self, "f4_btn2"):
-            self.f4_btn2.config(text=self._format_key(f4_key))
-        if hasattr(self, "start_btn"):
-            self.start_btn.config(text=f"▶ 开始连点 ({self._format_key(f4_key)})")
-        if hasattr(self, "points_frame"):
-            self.points_frame.config(text=f"点击点位  (按 {self._format_key(f2_key)} 捕获鼠标当前位置)")
-
-    def _restore_session(self, saved):
-        saved_mode = saved.get("mode", "fixed")
-        self.mode_var.set(saved_mode)
-        self._on_mode_change()
-        if saved_mode == "fixed":
-            sp = saved.get("current_profile", "")
-            if sp and sp in self.model.profiles:
-                self.profile_var.set(sp)
-                self.model.current_profile = sp
-                self._on_profile_select()
-
-    def _center_dialog(self, dialog):
-        dialog.update_idletasks()
-        dw, dh = dialog.winfo_width(), dialog.winfo_height()
-        rx, ry = self.root.winfo_x(), self.root.winfo_y()
-        rw, rh = self.root.winfo_width(), self.root.winfo_height()
-        dialog.geometry(f"+{rx+(rw-dw)//2}+{ry+(rh-dh)//2}")
+            return fn(*args, parent=self.root, **kwargs)
+        finally:
+            self.modal = False
+            if not self.closing:
+                self._bind()
 
     def _build_ui(self):
         main = ttk.Frame(self.root, padding=18)
@@ -170,18 +176,22 @@ class AutoClickerApp:
         row0.pack(fill="x", pady=(0, 8))
         self.mode_var = tk.StringVar(value="fixed")
         self.mode_fixed_rb = ttk.Radiobutton(row0, text="固定点位", variable=self.mode_var,
-                                              value="fixed", command=self._on_mode_change)
+                                              value="fixed", command=self._change_mode)
         self.mode_fixed_rb.pack(side="left", padx=(0, 8))
         self.mode_follow_rb = ttk.Radiobutton(row0, text="跟随鼠标", variable=self.mode_var,
-                                               value="follow", command=self._on_mode_change)
+                                               value="follow", command=self._change_mode)
         self.mode_follow_rb.pack(side="left")
 
+        self.topmost = tk.BooleanVar(value=self.settings.get("topmost", True))
+        ttk.Button(row0, text="恢复备份", command=self._restore_backup, width=10).pack(side="right")
+        ttk.Checkbutton(row0, text="窗口置顶", variable=self.topmost,
+                        command=lambda: self.root.attributes("-topmost", self.topmost.get())).pack(side="right")
         row1 = ttk.Frame(mgr)
         row1.pack(fill="x")
         self.profile_var = tk.StringVar()
         self.profile_cb = ttk.Combobox(row1, textvariable=self.profile_var, state="readonly", width=30)
         self.profile_cb.pack(side="left", padx=(0, 8))
-        self.profile_cb.bind("<<ComboboxSelected>>", self._on_profile_select)
+        self.profile_cb.bind("<<ComboboxSelected>>", self._select)
         self.btn_new = ttk.Button(row1, text="新建", command=self._new_profile, width=7)
         self.btn_new.pack(side="left", padx=3)
         self.btn_del = ttk.Button(row1, text="删除", command=self._del_profile, width=7)
@@ -196,6 +206,7 @@ class AutoClickerApp:
 
         # 固定点位时的控件容器
         self.fixed_container = ttk.Frame(self.points_frame)
+        self.fixed_container.pack(fill="both", expand=True)
 
         list_frame = ttk.Frame(self.fixed_container)
         list_frame.pack(fill="both", expand=True)
@@ -226,22 +237,19 @@ class AutoClickerApp:
         cfg_row1.pack(fill="x", pady=(0, 6))
         ttk.Label(cfg_row1, text="点击间隔 (秒)：", font=("", 10),
                   width=LABEL_WIDTH).pack(side="left")
-        self.interval_var = tk.DoubleVar(value=0.5)
+        self.interval_var = tk.StringVar(value="0.5")
         self.interval_spin = ttk.Spinbox(cfg_row1, from_=0.05, to=MAX_INTERVAL, increment=0.05,
                                          textvariable=self.interval_var, width=10)
         self.interval_spin.pack(side="left", padx=8)
-        self.interval_spin.bind("<FocusOut>", self._on_interval_focus_out)
-        self.interval_var.trace_add("write", self._on_interval_change)
 
         cfg_row2 = ttk.Frame(cfg)
         cfg_row2.pack(fill="x", pady=(0, 6))
         ttk.Label(cfg_row2, text="循环次数 (0=无限)：", font=("", 10),
                   width=LABEL_WIDTH).pack(side="left")
-        self.loop_var = tk.IntVar(value=0)
+        self.loop_var = tk.StringVar(value="0")
         self.loop_spin = ttk.Spinbox(cfg_row2, from_=0, to=MAX_LOOP, increment=1,
                                      textvariable=self.loop_var, width=10)
         self.loop_spin.pack(side="left", padx=8)
-        self.loop_var.trace_add("write", self._on_loop_change)
 
         cfg_row3 = ttk.Frame(cfg)
         cfg_row3.pack(fill="x")
@@ -255,532 +263,458 @@ class AutoClickerApp:
         ctrl = ttk.Frame(main)
         ctrl.pack(fill="x", pady=(0, 8))
 
-        self.start_btn = ttk.Button(ctrl, text="▶ 开始连点 (F4)", command=self._toggle_clicking, width=22)
+        self.start_btn = ttk.Button(ctrl, text="▶ 开始连点 (F4)", command=self._toggle, width=28)
         self.start_btn.pack(side="left", padx=(0, 14))
 
         self.status_label = ttk.Label(ctrl, text="状态：已停止", foreground="red", font=("", 10))
+        self.status_label.config(wraplength=330)
         self.status_label.pack(side="left")
 
-        # ===== 快捷键配置区 =====
-        self.tip_frame = ttk.Frame(main)
-        self.tip_frame.pack(fill="x", pady=(4, 0))
 
-        # 固定点位模式：F2 + F4
-        self.tip_fixed = ttk.Frame(self.tip_frame)
-        self.tip_fixed.pack(fill="x")
-        self.f2_btn = ttk.Button(self.tip_fixed, text=self._format_key(self.f2_key), width=8,
-                                 command=lambda: self._change_hotkey("f2"))
-        self.f2_btn.pack(side="left")
-        self.f2_label = ttk.Label(self.tip_fixed, text="— 捕获鼠标位置", font=("", 10))
-        self.f2_label.pack(side="left", padx=(4, 16))
-        self.f4_btn = ttk.Button(self.tip_fixed, text=self._format_key(self.f4_key), width=8,
-                                 command=lambda: self._change_hotkey("f4"))
-        self.f4_btn.pack(side="left")
-        self.f4_label = ttk.Label(self.tip_fixed, text="— 开始 / 停止连点", font=("", 10))
-        self.f4_label.pack(side="left", padx=(4, 0))
+        self.key_buttons = {}
+        tips = ttk.Frame(main)
+        tips.pack(fill="x")
+        for action, label in zip(DEFAULT_KEYS, ("采集", "启停", "紧急停止")):
+            row = ttk.Frame(tips)
+            row.pack(side="left", padx=(0, 10))
+            ttk.Label(row, text=label).pack(side="left")
+            btn = ttk.Button(row, command=lambda k=action: self._change_key(k))
+            btn.pack(side="left", padx=(4, 0))
+            self.key_buttons[action] = btn
+        ttk.Label(main, text="点击键名改键  ·  最小化自动停止  ·  还原后请手动启动").pack(anchor="w", pady=(6, 0))
 
-        # 跟随鼠标模式：仅 F4
-        self.tip_follow = ttk.Frame(self.tip_frame)
-        self.f4_btn2 = ttk.Button(self.tip_follow, text=self._format_key(self.f4_key), width=8,
-                                  command=lambda: self._change_hotkey("f4"))
-        self.f4_btn2.pack(side="left")
-        self.f4_label2 = ttk.Label(self.tip_follow, text="— 开始 / 停止连点", font=("", 10))
-        self.f4_label2.pack(side="left", padx=(4, 0))
+    def _restore_backup(self):
+        if self.runner.busy:
+            return
+        if not self._commit():
+            return
+        store = self.profile_store
+        files = store.history()
+        if not files:
+            self._status("暂无方案备份")
+            return
+        def choose(parent):
+            dialog = tk.Toplevel(parent)
+            dialog.transient(parent)
+            dialog.title("恢复方案备份")
+            dialog.attributes("-topmost", True)
+            ttk.Label(dialog, text="恢复全部方案，当前文件会另外保留").pack(padx=18, pady=12)
+            selector = ttk.Combobox(dialog, state="readonly", width=36, values=[
+                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(f.stat().st_mtime))
+                + f"   第 {i} 份" for i, f in enumerate(files, 1)])
+            selector.pack(padx=18)
+            selector.current(0)
+            result = []
+            def confirm():
+                result.append(files[selector.current()])
+                dialog.destroy()
+            ttk.Button(dialog, text="确认恢复", command=confirm).pack(pady=14)
+            dialog.geometry(f"+{parent.winfo_rootx()+40}+{parent.winfo_rooty()+80}")
+            dialog.grab_set()
+            parent.wait_window(dialog)
+            return result[0] if result else None
+        backup = self._dialog(choose)
+        if backup:
+            try:
+                self.profiles = store.recover(backup)
+            except (OSError, ValueError, RecursionError) as exc:
+                self._dialog(messagebox.showerror, "恢复失败", str(exc))
+                return
+            if self.current not in self.profiles:
+                self.current = next(iter(self.profiles), "")
+            self._refresh()
+            self._status("已恢复方案备份")
 
-        # 通用提示
-        ttk.Label(main, text="点击上方按钮可修改快捷键，支持组合键如 Ctrl+Shift+X",
-                  font=("", 10)).pack(anchor="w", pady=(6, 0))
+    def _target(self):
+        return self.settings["follow"] if self.mode == "follow" else self.profiles.get(self.current)
 
-        # 初始状态
-        self._on_mode_change()
+    def _fields(self, data):
+        self.interval_var.set(str(data["interval"]))
+        self.loop_var.set(str(data["loop_count"]))
+        self.click_type_var.set(data["button"])
 
-    # ---------- 模式切换 ----------
-
-    def _on_mode_change(self):
-        mode = self.mode_var.get()
-        if mode == "follow":
-            self.fixed_container.pack_forget()
-            self.follow_label.pack(fill="both", expand=True)
-            self.points_frame.config(text="跟随鼠标")
-            self.tip_fixed.pack_forget()
-            self.tip_follow.pack(fill="x")
-            self.profile_cb.config(state="disabled")
-            self.btn_new.config(state="disabled")
-            self.btn_del.config(state="disabled")
-            self.loop_spin.config(state="disabled")
+    def _commit(self):
+        target = self._target()
+        if target is None:
+            return True
+        try:
+            values = parse_fields(self.interval_var.get(), self.loop_var.get(), self.click_type_var.get())
+        except ValueError as exc:
+            self._fields(target)
+            self._status(f"{exc}，已还原", "red")
+            return False
+        if all(target[key] == value for key, value in values.items()):
+            return True
+        old = options(target)
+        target.update(values)
+        if self.mode == "fixed":
+            ok = self._save(self.profile_store, self.profiles)
         else:
+            ok = self._save(self.settings_store, self._settings())
+        if not ok:
+            target.update(old)
+        return ok
+
+    def _refresh(self):
+        fixed = self.mode == "fixed"
+        self.mode_var.set(self.mode)
+        self.profile_cb.configure(values=list(self.profiles), state="readonly" if fixed else "disabled")
+        self.profile_var.set(self.current if fixed else "")
+        self.btn_new.configure(state="normal" if fixed else "disabled")
+        self.btn_del.configure(state="normal" if fixed and self.current else "disabled")
+        if fixed:
             self.follow_label.pack_forget()
             self.fixed_container.pack(fill="both", expand=True)
-            self.points_frame.config(text="点击点位  (按 F2 捕获鼠标当前位置)")
-            self.tip_follow.pack_forget()
-            self.tip_fixed.pack(fill="x")
-            self.profile_cb.config(state="readonly")
-            self.btn_new.config(state="normal")
-            self.btn_del.config(state="normal")
-            self.loop_spin.config(state="normal")
-
-    # ---------- 点击控制 ----------
-
-    def _toggle_clicking(self):
-        if self.model.running:
-            self._stop()
         else:
-            self._start()
+            self.fixed_container.pack_forget()
+            self.follow_label.pack(fill="both", expand=True)
+        self._fields(self._target() or options({}))
+        self._points()
+        self._labels()
 
-    def _start(self):
-        mode = self.mode_var.get()
+    def _labels(self):
+        for key, btn in self.key_buttons.items():
+            btn.config(text=show_key(self.keys[key]))
+        capture = show_key(self.keys["f2_hotkey"])
+        toggle = show_key(self.keys["f4_hotkey"])
+        title = f"点击点位  (按 {capture} 捕获鼠标当前位置)" if self.mode == "fixed" else "跟随鼠标"
+        self.points_frame.config(text=title)
+        self.key_buttons["f2_hotkey"].config(state="normal" if self.mode == "fixed" else "disabled")
+        running = self.runner.busy
+        stopping = running and self.runner.event.is_set()
+        label = "正在停止…" if stopping else ("■ 停止连点" if running else "▶ 开始连点")
+        self.start_btn.config(text=f"{label} ({toggle})", state="disabled" if stopping else "normal")
 
-        if mode == "fixed":
-            name = self.profile_var.get()
-            if not name or name not in self.model.profiles:
-                messagebox.showwarning("提示", "请先选择或创建一个方案")
-                return
-            pts = self.model.profiles[name].get("points", [])
-            if not pts:
-                messagebox.showwarning("提示", "该方案没有设置点击点位")
-                return
-            profile = self.model.profiles[name]
-            profile["interval"] = self.interval_var.get()
-            profile["loop_count"] = self.loop_var.get()
-
-        interval = max(self.interval_var.get(), 0.05)
-        loop_count = self.loop_var.get()
-        self.model.stop_flag = False
-        self.model.running = True
-        self.start_btn.config(text="■ 停止连点 (F4)")
-        self.status_label.config(text="状态：运行中", foreground="green")
-        t = threading.Thread(target=self._click_loop, args=(mode, interval, loop_count), daemon=True)
-        t.start()
-
-    def _stop(self):
-        self.model.stop_flag = True
-        self.model.running = False
-        self.start_btn.config(text="▶ 开始连点 (F4)")
-        self.status_label.config(text="状态：已停止", foreground="red")
-
-    def _click_loop(self, mode, interval, loop_count):
-        btn = self.click_type_var.get()
-        name = self.profile_var.get()
-        profile = self.model.profiles.get(name, {})
-        points = profile.get("points", []) if mode == "fixed" else []
-        total_points = len(points)
-        point_idx = 0
-        cycle = 0
-
-        while not self.model.stop_flag:
-            if mode == "follow":
-                x, y = pyautogui.position()
-            else:
-                x, y = points[point_idx]
-                point_idx += 1
-
-            pyautogui.click(x, y, button=btn)
-
-            if mode == "fixed" and point_idx >= total_points:
-                cycle += 1
-                if loop_count > 0 and cycle >= loop_count:
-                    break
-                point_idx = 0
-            elif mode == "follow":
-                cycle += 1
-                if loop_count > 0 and cycle >= loop_count:
-                    break
-
-            remaining = interval
-            while remaining > 0 and not self.model.stop_flag:
-                sleep_chunk = min(remaining, 0.01)
-                time.sleep(sleep_chunk)
-                remaining -= sleep_chunk
-
-        # 停止后释放可能卡住的修饰键
-        try:
-            pyautogui.keyUp('alt')
-            pyautogui.keyUp('ctrl')
-            pyautogui.keyUp('shift')
-        except:
-            pass
-
-        self.root.after(0, self._on_thread_stop)
-
-    def _on_thread_stop(self):
-        self._stop()
-
-    # ---------- 点位操作 ----------
-
-    def _capture_point(self):
-        if self.mode_var.get() == "follow":
-            return
-
-        x, y = pyautogui.position()
-        name = self.profile_var.get()
-        if not name:
-            messagebox.showwarning("提示", "请先创建或选择一个方案")
-            return
-        if name not in self.model.profiles:
-            return
-        self.model.profiles[name].setdefault("points", []).append([x, y])
-        self.model.save()
-        self._refresh_point_list(scroll_to_bottom=True)
-        self.status_label.config(text=f"已捕获 ({x}, {y})", foreground="blue")
-        self.root.after(2000, lambda: self.status_label.config(
-            text="状态：运行中" if self.model.running else "状态：已停止",
-            foreground="green" if self.model.running else "red"))
-
-    def _refresh_point_list(self, scroll_to_bottom=False):
+    def _points(self, select=None):
         self.point_listbox.delete(0, tk.END)
+        for i, (x, y) in enumerate(self.profiles.get(self.current, {}).get("points", []), 1):
+            self.point_listbox.insert(tk.END, f"#{i}: ({x:>5}, {y:>5})")
+        if select is not None:
+            self.point_listbox.selection_set(select)
+            self.point_listbox.see(select)
+
+    def _select(self, event=None):
         name = self.profile_var.get()
-        if name and name in self.model.profiles:
-            pts = self.model.profiles[name].get("points", [])
-            for i, (x, y) in enumerate(pts):
-                self.point_listbox.insert(tk.END, f"#{i+1}: ({x:>5}, {y:>5})")
-            if scroll_to_bottom and pts:
-                self.point_listbox.yview_moveto(1)
+        if not self.runner.busy and name in self.profiles and self._commit():
+            self.current = name
+        self._refresh()
+
+    def _change_mode(self):
+        if not self.runner.busy and self._commit():
+            self.mode = self.mode_var.get()
+        self._refresh()
+        self._bind()
+
+    def _new_profile(self):
+        if self.runner.busy or not self._commit():
+            return
+        name = self._dialog(simpledialog.askstring, "新建方案", "请输入方案名称")
+        if name is None:
+            return
+        name = name.strip()
+        if not name or name in self.profiles:
+            self._status("名称为空或已存在", "red")
+            return
+        self.profiles[name] = dict(points=[], **options({}))
+        self.current = name
+        self._refresh()
+        self._save(self.profile_store, self.profiles)
+
+    def _del_profile(self):
+        if self.runner.busy or not self.current:
+            return
+        if self._dialog(messagebox.askyesno, "确认删除", f"删除方案「{self.current}」？"):
+            del self.profiles[self.current]
+            self.current = next(iter(self.profiles), "")
+            self._refresh()
+            self._save(self.profile_store, self.profiles)
+
+    def _capture(self, point=None):
+        if self.runner.busy or self.mode != "fixed" or self.minimized:
+            return
+        if not self.current:
+            self._status("请先新建或选择方案", "red")
+            return
+        x, y = point or pyautogui.position()
+        layout = win.monitors()
+        if not visible((x, y), layout):
+            self._status("点位不在显示器内", "red")
+            return
+        data = self._target()
+        if not data["points"]:
+            data["layout"] = [list(r) for r in layout]
+        data["points"].append([x, y])
+        self._points(tk.END)
+        if self._save(self.profile_store, self.profiles):
+            self._status(f"已捕获 ({x}, {y})")
 
     def _del_point(self):
         sel = self.point_listbox.curselection()
-        if not sel:
-            return
-        idx = sel[0]
-        name = self.profile_var.get()
-        if name and name in self.model.profiles:
-            del self.model.profiles[name]["points"][idx]
-            self.model.save()
-            self._refresh_point_list()
+        if not self.runner.busy and sel:
+            del self._target()["points"][sel[0]]
+            self._points()
+            self._save(self.profile_store, self.profiles)
 
     def _clear_points(self):
-        name = self.profile_var.get()
-        if not name or name not in self.model.profiles:
+        if self.runner.busy or not self.current or not self._target()["points"]:
             return
-        if not self.model.profiles[name].get("points"):
-            return
-
-        dialog = tk.Toplevel(self.root)
-        dialog.title("确认清空")
-        dialog.geometry("320x130")
-        dialog.resizable(False, False)
-        dialog.attributes("-topmost", True)
-        dialog.transient(self.root)
-        dialog.grab_set()
-        self._center_dialog(dialog)
-
-        ttk.Label(dialog, text="确定清空当前方案的所有点位吗？", font=("", 10)).pack(pady=(20, 16))
-        btn_row = ttk.Frame(dialog)
-        btn_row.pack()
-        ttk.Button(btn_row, text="确认清空", command=lambda: self._do_clear_points(dialog), width=12).pack(side="left", padx=8)
-        ttk.Button(btn_row, text="取消", command=dialog.destroy, width=12).pack(side="left", padx=8)
-        dialog.wait_window()
-
-    def _do_clear_points(self, dialog):
-        name = self.profile_var.get()
-        if name and name in self.model.profiles:
-            self.model.profiles[name]["points"] = []
-            self.model.save()
-            self._refresh_point_list()
-        dialog.destroy()
+        if self._dialog(messagebox.askyesno, "清空点位", "确定清空当前方案的所有点位？"):
+            self._target()["points"].clear()
+            self._points()
+            self._save(self.profile_store, self.profiles)
 
     def _move_point(self, direction):
         sel = self.point_listbox.curselection()
-        if not sel:
+        if self.runner.busy or not sel:
             return
-        idx = sel[0]
-        name = self.profile_var.get()
-        pts = self.model.profiles[name]["points"]
-        new_idx = idx + direction
-        if 0 <= new_idx < len(pts):
-            pts[idx], pts[new_idx] = pts[new_idx], pts[idx]
-            self.model.save()
-            self._refresh_point_list()
-            self.point_listbox.selection_set(new_idx)
-            self.point_listbox.see(new_idx)
+        pts = self._target()["points"]
+        i, j = sel[0], sel[0] + direction
+        if 0 <= j < len(pts):
+            pts[i], pts[j] = pts[j], pts[i]
+            self._points(j)
+            self._save(self.profile_store, self.profiles)
 
-    # ---------- 方案管理 ----------
-
-    def _refresh_profile_list(self):
-        names = list(self.model.profiles.keys())
-        self.profile_cb["values"] = names
-        if self.model.current_profile and self.model.current_profile in names:
-            self.profile_var.set(self.model.current_profile)
-        elif names:
-            self.profile_var.set(names[0])
-            self.model.current_profile = names[0]
+    def _editing(self, enabled):
+        def children(frame):
+            for child in frame.winfo_children():
+                if isinstance(child, (ttk.Button, ttk.Radiobutton, ttk.Spinbox, ttk.Combobox)):
+                    child.state(["!disabled" if enabled else "disabled"])
+                children(child)
+        children(self.root)
+        if enabled:
+            self._refresh()
         else:
-            self.profile_var.set("")
-            self.model.current_profile = None
-        self._refresh_point_list()
-        self._refresh_settings()
+            self.start_btn.state(["!disabled"])
+            self._labels()
 
-    def _save_current_settings(self):
-        name = self.model.current_profile
-        if name and name in self.model.profiles:
-            self.model.profiles[name]["interval"] = self.interval_var.get()
-            self.model.profiles[name]["loop_count"] = self.loop_var.get()
-            self.model.save()
+    def _active_keys(self, keys):
+        active = {"panic_hotkey": keys["panic_hotkey"]}
+        if not self.modal and not self.minimized:
+            active["f4_hotkey"] = keys["f4_hotkey"]
+            if self.mode == "fixed":
+                active["f2_hotkey"] = keys["f2_hotkey"]
+        return active
 
-    def _on_profile_select(self, event=None):
-        self._save_current_settings()
-        name = self.profile_var.get()
-        if name and name in self.model.profiles:
-            self.model.current_profile = name
-            self._refresh_point_list()
-            self._refresh_settings()
-
-    def _refresh_settings(self):
-        name = self.profile_var.get()
-        if name and name in self.model.profiles:
-            interval = self.model.profiles[name].get("interval", 0.5)
-            self.interval_var.set(interval)
-            loop_count = self.model.profiles[name].get("loop_count", 0)
-            self.loop_var.set(loop_count)
-
-    def _on_interval_change(self, *args):
-        if self._clamping:
-            return
+    def _bind(self):
         try:
-            val = float(self.interval_var.get())
-        except:
-            return
-        if val > MAX_INTERVAL:
-            self._clamping = True
-            self.interval_var.set(MAX_INTERVAL)
-            self._clamping = False
-            self.root.bell()
-
-    def _on_interval_focus_out(self, event=None):
-        try:
-            val = float(self.interval_var.get())
-        except:
-            return
-        if val < 0.05:
-            self._clamping = True
-            self.interval_var.set(0.05)
-            self._clamping = False
-            self.root.bell()
-
-    def _on_loop_change(self, *args):
-        if self._clamping:
-            return
-        try:
-            val = int(float(self.loop_var.get()))
-        except:
-            return
-        if val > MAX_LOOP:
-            self._clamping = True
-            self.loop_var.set(MAX_LOOP)
-            self._clamping = False
-            self.root.bell()
-        elif val < 0:
-            self._clamping = True
-            self.loop_var.set(0)
-            self._clamping = False
-
-    def _new_profile(self):
-        dialog = tk.Toplevel(self.root)
-        dialog.title("新建方案")
-        dialog.geometry("360x150")
-        dialog.resizable(False, False)
-        dialog.attributes("-topmost", True)
-        dialog.transient(self.root)
-        dialog.grab_set()
-        self._center_dialog(dialog)
-
-        ttk.Label(dialog, text="请输入方案名称：", font=("", 11)).pack(pady=(16, 8))
-        entry = ttk.Entry(dialog, width=32, font=("", 11))
-        entry.pack(padx=20)
-        entry.focus()
-
-        def confirm():
-            name = entry.get().strip()
-            if not name:
-                messagebox.showwarning("提示", "名称不能为空", parent=dialog)
-                return
-            if name in self.model.profiles:
-                messagebox.showwarning("提示", "该方案已存在", parent=dialog)
-                return
-            self.model.profiles[name] = {"points": [], "interval": 0.5, "loop_count": 0}
-            self.model.save()
-            self.model.current_profile = name
-            self._refresh_profile_list()
-            self.profile_var.set(name)
-            dialog.destroy()
-
-        entry.bind("<Return>", lambda e: confirm())
-        btn_frame = ttk.Frame(dialog)
-        btn_frame.pack(pady=14)
-        ttk.Button(btn_frame, text="确认创建", command=confirm, width=14).pack()
-        dialog.wait_window()
-
-    def _del_profile(self):
-        name = self.profile_var.get()
-        if not name:
-            return
-
-        dialog = tk.Toplevel(self.root)
-        dialog.title("确认删除")
-        dialog.geometry("340x130")
-        dialog.resizable(False, False)
-        dialog.attributes("-topmost", True)
-        dialog.transient(self.root)
-        dialog.grab_set()
-        self._center_dialog(dialog)
-
-        ttk.Label(dialog, text=f"确定删除方案「{name}」吗？", font=("", 10)).pack(pady=(20, 16))
-        btn_row = ttk.Frame(dialog)
-        btn_row.pack()
-        ttk.Button(btn_row, text="确认删除", command=lambda: self._do_del_profile(dialog), width=12).pack(side="left", padx=8)
-        ttk.Button(btn_row, text="取消", command=dialog.destroy, width=12).pack(side="left", padx=8)
-        dialog.wait_window()
-
-    def _do_del_profile(self, dialog):
-        name = self.profile_var.get()
-        if name and name in self.model.profiles:
-            del self.model.profiles[name]
-            self.model.save()
-            if self.model.current_profile == name:
-                self.model.current_profile = None
-            self._refresh_profile_list()
-        dialog.destroy()
-
-    # ---------- 快捷键配置 ----------
-
-    @staticmethod
-    def _format_key(key):
-        """格式化按键显示名，如 ctrl+shift+f2 → Ctrl+Shift+F2"""
-        parts = key.split("+")
-        formatted = []
-        for p in parts:
-            p = p.strip()
-            if p.startswith("f") and len(p) > 1 and p[1:].isdigit():
-                formatted.append(p.upper())
-            elif len(p) > 1:
-                formatted.append(p.capitalize())
-            else:
-                formatted.append(p.upper())
-        return "+".join(formatted)
-
-    def _change_hotkey(self, which):
-        """弹出对话框让用户按下新快捷键"""
-        dialog = tk.Toplevel(self.root)
-        dialog.title("设置快捷键")
-        dialog.resizable(False, False)
-        dialog.transient(self.root)
-        dialog.grab_set()
-
-        frame = ttk.Frame(dialog, padding=20)
-        frame.pack(fill="both", expand=True)
-
-        ttk.Label(frame, text="请按下需要的快捷键...", font=("", 11)).pack(pady=(0, 12))
-
-        current_var = tk.StringVar(value="等待按键...")
-        current_label = ttk.Label(frame, textvariable=current_var, font=("", 14, "bold"),
-                                  foreground="#0066cc")
-        current_label.pack(pady=(0, 12))
-
-        ttk.Label(frame, text="支持组合键，如 Ctrl+Shift+X",
-                  foreground="#999", font=("", 9)).pack()
-
-        pressed = set()
-        displayed = ""
-        result = {"keys": None}
-
-        def on_key(e):
-            nonlocal displayed
-            if e.event_type == "down":
-                name = e.name
-                name_map = {
-                    "left windows": "win", "right windows": "win",
-                    "left ctrl": "ctrl", "right ctrl": "ctrl",
-                    "left alt": "alt", "right alt": "alt",
-                    "left shift": "shift", "right shift": "shift",
-                }
-                name = name_map.get(name, name)
-                if name not in pressed:
-                    pressed.add(name)
-                    # 排序：修饰键在前，普通键在后
-                    mod_order = {"ctrl": 0, "alt": 1, "shift": 2, "win": 3}
-                    sorted_keys = sorted(pressed, key=lambda k: mod_order.get(k, 99))
-                    displayed = "+".join(sorted_keys)
-                    dialog.after(0, lambda d=displayed: current_var.set(d))
-
-        hook_id = keyboard.hook(on_key)
-
-        def confirm():
-            if pressed:
-                result["keys"] = displayed
-            dialog.destroy()
-
-        def cancel():
-            dialog.destroy()
-
-        btn_frame = ttk.Frame(frame)
-        btn_frame.pack(pady=(12, 0))
-        ttk.Button(btn_frame, text="确定", command=confirm, width=10).pack(side="left", padx=(0, 8))
-        ttk.Button(btn_frame, text="取消", command=cancel, width=10).pack(side="left")
-
-        dialog.bind("<Return>", lambda e: confirm())
-        dialog.bind("<Escape>", lambda e: cancel())
-
-        def cleanup():
+            win.check_keys(self.keys)
+            self.revision = self.hotkeys.configure(self._active_keys(self.keys))
+            self.ready = True
+        except (ValueError, RuntimeError) as exc:
+            self.runner.stop()
+            self.ready = False
+            self.revision = None
+            self._status(str(exc), "red")
             try:
-                keyboard.unhook(hook_id)
-            except:
-                pass
+                self.hotkeys.configure({"panic_hotkey": self.keys["panic_hotkey"]})
+            except (ValueError, RuntimeError):
+                logging.warning("紧急键注册失败")
+        self._labels()
+        return self.ready
 
-        dialog.protocol("WM_DELETE_WINDOW", lambda: (cleanup(), dialog.destroy()))
+    def _record(self, action, parent):
+        dialog = tk.Toplevel(parent)
+        dialog.title("设置快捷键")
+        dialog.transient(parent)
+        dialog.resizable(False, False)
+        dialog.attributes("-topmost", True)
+        value = tk.StringVar(dialog, "请按功能键或组合键")
+        result = []
+        ttk.Label(dialog, textvariable=value, width=36, anchor="center").pack(padx=18, pady=18)
+        row = ttk.Frame(dialog)
+        row.pack(pady=(0, 14))
+        choice = [None]
 
-        self._center_dialog(dialog)
-        dialog.wait_window()
-        cleanup()
+        def record(event):
+            if event.keycode in (16, 17, 18, 91, 92):
+                return "break"
+            bits = sum(bit for vk, bit in [(17, 2), (18, 1), (16, 4), (91, 8)]
+                       if win.user.GetKeyState(vk) & 0x8000)
+            if win.user.GetKeyState(92) & 0x8000:
+                bits |= 8
+            try:
+                name = win.key_name((bits, event.keycode))
+                win.check_keys({**self.keys, action: name})
+                value.set(show_key(name))
+                choice[0] = name
+            except (StopIteration, ValueError) as exc:
+                value.set(str(exc) or "该按键暂不支持")
+                choice[0] = None
+            return "break"
 
-        if result["keys"] is None or result["keys"] == "":
+        def confirm():
+            if choice[0]:
+                result.append(choice[0])
+                dialog.destroy()
+
+        ttk.Button(row, text="确定", command=confirm).pack(side="left")
+        ttk.Button(row, text="取消", command=dialog.destroy).pack(side="left")
+        dialog.bind("<KeyPress>", record)
+        dialog.update_idletasks()
+        dialog.geometry(f"+{parent.winfo_rootx()+40}+{parent.winfo_rooty()+80}")
+        dialog.grab_set()
+        dialog.focus_set()
+        parent.wait_window(dialog)
+        return result[0] if result else None
+
+    def _change_key(self, action):
+        if self.runner.busy:
             return
-
-        # 保存并重注册
-        settings = load_settings()
-        settings[f"{which}_hotkey"] = result["keys"]
-        save_settings(self.root.geometry(), self.mode_var.get(), self.profile_var.get(),
-                      **{f"{which}_hotkey": result["keys"]})
-        self._setup_hotkeys(settings)
-
-    # ---------- 最小化/恢复热键管理 ----------
-
-    def _on_unmap(self, event):
-        if not self._hotkeys_active:
+        name = self._dialog(self._record, action)
+        if not name or self.closing:
             return
-        for attr in ("_f2_hid", "_f4_hid"):
-            hid = getattr(self, attr, None)
-            if hid is not None:
-                try:
-                    keyboard.remove_hotkey(hid)
-                except:
-                    pass
-        self._hotkeys_active = False
+        old = self.keys
+        self.keys = {**old, action: name}
+        if not self._bind() or not self._save(self.settings_store, self._settings()):
+            self.keys = old
+            self._bind()
+        else:
+            self._status("快捷键已更新")
 
-    def _on_map(self, event):
-        if self._hotkeys_active:
+    def _unmap(self, event):
+        if event.widget is self.root and not self.closing:
+            self.minimized = True
+            self.runner.stop("最小化已停止")
+            self._bind()
+
+    def _map(self, event):
+        if event.widget is self.root and self.minimized and not self.closing:
+            self.minimized = False
+            self._bind()
+
+    def _toggle(self):
+        if self.runner.busy:
+            self.runner.stop()
+            self._labels()
             return
-        self._setup_hotkeys()
-        self._hotkeys_active = True
+        if self.closing or self.modal or self.minimized or self.root.state() not in ("normal", "zoomed"):
+            return
+        if not self._bind() or not self._commit():
+            return
+        target = self._target()
+        if self.mode == "fixed" and (not target or not target["points"]):
+            self._status("请先选择方案并采集点位", "red")
+            return
+        layout = win.monitors()
+        if self.mode == "fixed":
+            points = tuple(tuple(p) for p in target["points"])
+            for i, p in enumerate(points, 1):
+                if not visible(p, layout):
+                    self._status(f"第 {i} 个点位已超出屏幕，未启动", "red")
+                    return
+            signature = [list(r) for r in layout]
+            if target.get("layout") != signature:
+                if "layout" in target and not self._dialog(
+                    messagebox.askyesno, "显示器布局或缩放已更改",
+                    "请核对本方案的所有坐标。确认这些位置仍正确并按当前布局运行？",
+                    default="no"
+                ):
+                    return
+                previous = target.get("layout")
+                target["layout"] = signature
+                if not self._save(self.profile_store, self.profiles):
+                    if previous is None:
+                        target.pop("layout", None)
+                    else:
+                        target["layout"] = previous
+                    return
+        else:
+            points = ()
+        if (not self.ready or self.minimized or self.closing or self.root.state() not in ("normal", "zoomed")
+                or time.monotonic() < self.panic_until):
+            return
+        if self.runner.start(Task(points, layout=layout, **options(target))):
+            self._editing(False)
+            self._status("状态：运行中", "green")
 
-    # ---------- 关闭 ----------
+    def _poll(self):
+        self.poll_id = None
+        if self.closing:
+            return
+        try:
+            # Handle pending stop requests before releasing a completed task.
+            while not self.events.empty():
+                revision, action, when = self.events.get_nowait()
+                if action == "panic_hotkey":
+                    self.runner.stop("已紧急停止")
+                    self.ignore_before = max(self.ignore_before, when + 0.35)
+                    self._status("已紧急停止", "red")
+                elif revision == self.revision and not self.modal and not self.minimized:
+                    if action == "f4_hotkey" and self.runner.busy:
+                        self.runner.stop()
+                        self.ignore_before = max(self.ignore_before, when + 0.15)
+                        self._labels()
+                        continue
+                    if when < self.ignore_before or time.monotonic() - when >= 0.5:
+                        continue
+                    if action == "f4_hotkey":
+                        self._toggle()
+                    elif action == "f2_hotkey":
+                        self._capture()
+            done = self.runner.finish()
+            if done:
+                self._editing(True)
+                self._status(done, "red")
+        finally:
+            if not self.closing:
+                self.poll_id = self.root.after(15, self._poll)
 
     def _on_close(self):
-        geo = self.root.geometry()
-        save_settings(geo, self.mode_var.get(), self.profile_var.get(),
-                      f2_hotkey=self.f2_key, f4_hotkey=self.f4_key)
-        self._save_current_settings()
-        self.model.save()
-        self._stop()
-        try:
-            keyboard.unhook_all()
-        except:
-            pass
-        self.root.destroy()
-        os._exit(0)
+        if self.closing:
+            return
+        self.closing = True
+        self.runner.stop()
+        if self.poll_id is not None:
+            self.root.after_cancel(self.poll_id)
+        self.hotkeys.close()
+        self._finish_close()
 
-    def run(self):
-        self.root.mainloop()
+    def _finish_close(self):
+        self.runner.finish()
+        if self.runner.busy:
+            self.root.after(15, self._finish_close)
+            return
+        try:
+            target = self._target()
+            if target is not None:
+                try:
+                    target.update(parse_fields(self.interval_var.get(), self.loop_var.get(),
+                                               self.click_type_var.get()))
+                except ValueError:
+                    pass  # Keep the last valid values.
+            ok = self._save(self.profile_store, self.profiles)
+            if not self._save(self.settings_store, self._settings()) or not ok:
+                messagebox.showwarning("保存失败", "部分更改未保存。请检查目录权限和配置文件。", parent=self.root)
+        finally:
+            self.root.destroy()
+
+
+def main():
+    handle = win.instance()
+    if not handle:
+        win.user.MessageBoxW(None, "已有连点器在运行，请还原原窗口。", "连点器", 0x40)
+        return
+    app = None
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        with tempfile.TemporaryFile(dir=BASE_DIR):
+            pass
+        log = RotatingFileHandler(BASE_DIR / "autoclicker.log", maxBytes=256*1024,
+                                  backupCount=3, encoding="utf-8", delay=True)
+        logging.basicConfig(handlers=[log], level=logging.WARNING,
+                            format="%(asctime)s %(levelname)s %(message)s")
+        app = AutoClickerApp(root)
+        root.mainloop()
+    except (OSError, ValueError, tk.TclError, RuntimeError) as exc:
+        logging.exception("启动失败")
+        win.user.MessageBoxW(None, f"请检查程序目录权限和配置文件。\n{exc}", "无法启动连点器", 0x10)
+    finally:
+        if app and not app.closing:
+            app.runner.stop()
+            app.hotkeys.close()
+        win.kernel.CloseHandle(handle)
 
 
 if __name__ == "__main__":
-    app = AutoClickerApp()
-    app.run()
+    main()

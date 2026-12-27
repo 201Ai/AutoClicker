@@ -1,0 +1,283 @@
+"""Run on Windows with python -m unittest discover -s tests -v.
+No mouse input, global hotkey registration or access to user profiles.
+"""
+import json
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import auto_clicker as ac
+from runner import Runner, Task, visible
+from storage import Store, DEFAULT_KEYS
+import windows_input as win
+
+SCREENS = ((-1920, 0, 0, 1080, 144, 144), (0, 0, 1920, 1080, 96, 96))
+POINTS = ((-200, 300), (400, 350))
+PLAN = Task(POINTS, 0.05, 1, "right", SCREENS)
+
+
+class Files(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        self.store = Store(self.folder, "profiles")
+        self.original = {
+            "A": dict(points=[[1, 2]], interval=0.05, loop_count=0),
+            "B": dict(points=[[-200, 300]], interval=1.7, loop_count=3)
+        }
+        self.raw = json.dumps(self.original).encode()
+        self.store.path.write_bytes(self.raw)
+        (self.folder / "settings.json").write_text(json.dumps(dict(
+            current_profile="B", mode="fixed", f2_hotkey="f7", f4_hotkey="f8")))
+
+
+class StorageTests(Files):
+    def test_migration_and_rotation(self):
+        data = self.store.load()
+        self.store.save(data)
+        self.assertEqual(self.store.history()[0].read_bytes(), self.raw)
+        for i in range(14):
+            data["A"]["loop_count"] = i
+            self.store.save(data)
+        self.assertEqual(len(self.store.history()), 10)
+        self.assertEqual(self.store.load()["B"]["points"], [[-200, 300]])
+
+    def test_bad_config_cannot_be_overwritten(self):
+        self.store.save(self.store.load())
+        self.store.path.write_bytes(b"{bad")
+        with self.assertRaises(ValueError):
+            self.store.load()
+        with self.assertRaises(ValueError):
+            self.store.save({})
+        self.assertEqual(self.store.path.read_bytes(), b"{bad")
+        restored = self.store.recover(self.store.history()[0])
+        self.assertEqual(restored["B"]["loop_count"], 3)
+        self.assertEqual(next(self.store.backups.glob("*.bak")).read_bytes(), b"{bad")
+
+    def test_write_failure_and_external_change(self):
+        data = self.store.load()
+        with patch("storage.os.replace", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                self.store.save(data)
+        self.assertEqual(self.store.path.read_bytes(), self.raw)
+        self.store.path.write_bytes(b"{}")
+        with self.assertRaises(ValueError):
+            self.store.save(data)
+        self.assertEqual(self.store.path.read_bytes(), b"{}")
+
+    def test_invalid_schema(self):
+        for bad in (b'[]', b'{"version":99}', b'{"A":{"points":[[1]]}}',
+                    b'{"A":{"points":[],"loop_count":0.5}}'):
+            with self.assertRaises(ValueError):
+                self.store.parse(bad)
+
+    def test_fields(self):
+        for x, y in [("", "1"), ("nan", "2"), ("inf", "1"), ("0.04", "1"),
+                     ("1", "0.5"), ("1", ""), ("1", "-1"), ("1", "100000")]:
+            with self.assertRaises(ValueError):
+                ac.parse_fields(x, y, "left")
+        self.assertEqual(ac.parse_fields("0.05", "0", "left")["loop_count"], 0)
+
+
+class RunnerTests(unittest.TestCase):
+    def test_cancel_and_restart(self):
+        entered = threading.Event()
+        blocked = threading.Event()
+        def click(*args):
+            entered.set()
+            blocked.wait(1)
+        r = Runner(click, lambda: SCREENS)
+        self.assertTrue(r.start(PLAN))
+        self.assertTrue(entered.wait(1))
+        r.stop()
+        self.assertFalse(r.start(PLAN))
+        blocked.set()
+        r.thread.join(1)
+        self.assertEqual(r.finish(), "已手动停止")
+        r.start(PLAN)
+        r.thread.join(1)
+        self.assertEqual(r.finish(), "已完成")
+
+    def test_fixed_and_follow(self):
+        for plan, expected in [(PLAN, list(POINTS)), (Task((), .05, 3, "left", SCREENS), [None]*3)]:
+            calls = []
+            r = Runner(lambda p, b, e: calls.append((p, b)), lambda: SCREENS)
+            r.start(plan)
+            r.thread.join(1)
+            self.assertEqual(r.finish(), "已完成")
+            self.assertEqual(calls, [(p, plan.button) for p in expected])
+
+    def test_layout_change(self):
+        click = Mock()
+        r = Runner(click, lambda: SCREENS[:1])
+        r.start(PLAN)
+        r.thread.join(1)
+        self.assertIn("布局", r.finish())
+        click.assert_not_called()
+        self.assertTrue(visible((-1920, 0), SCREENS))
+        self.assertFalse(visible((1920, 0), SCREENS))
+
+    def test_failsafe(self):
+        with patch.object(ac.pyautogui, "moveTo", side_effect=ac.pyautogui.FailSafeException), \
+                patch.object(ac.pyautogui, "click") as click, patch.object(ac.win, "user") as user:
+            user.GetAsyncKeyState.return_value = 0
+            r = Runner(ac.click, lambda: SCREENS)
+            r.start(PLAN)
+            r.thread.join(1)
+            self.assertIn("保护", r.finish())
+            click.assert_not_called()
+
+    def test_wait_can_be_interrupted(self):
+        signal = threading.Event()
+        r = Runner(lambda *a: signal.set(), lambda: SCREENS)
+        r.start(Task(POINTS, 9999, 0, "left", SCREENS))
+        self.assertTrue(signal.wait(1))
+        r.stop("已紧急停止")
+        r.thread.join(1)
+        self.assertEqual(r.finish(), "已紧急停止")
+
+    def test_compensate_overhead_without_burst(self):
+        event = Mock()
+        event.is_set.return_value = False
+        event.wait.return_value = False
+        r = Runner(Mock(), lambda: SCREENS, Mock(side_effect=[1, 1.01, 2, 2.1, 3]))
+        r._loop(Task((), .05, 3, "left", SCREENS), event)
+        self.assertAlmostEqual(event.wait.call_args_list[0].args[0], .04)
+        self.assertAlmostEqual(event.wait.call_args_list[1].args[0], .05)
+
+
+class HotkeyTests(unittest.TestCase):
+    def test_conflict(self):
+        with self.assertRaises(ValueError):
+            win.check_keys({"a": "shift+ctrl+x", "b": "ctrl+shift+x"})
+        with self.assertRaises(ValueError):
+            win.key_code("a")
+
+    def test_registration_rollback(self):
+        with patch.object(win, "user") as u:
+            u.PeekMessageW.return_value = 0
+            k = win.Hotkeys(Mock(), Mock())
+            try:
+                k.configure(DEFAULT_KEYS)
+                before = k.bound.copy()
+                u.RegisterHotKey.side_effect = [True, False]
+                with self.assertRaises(ValueError):
+                    k.configure(dict(DEFAULT_KEYS, f2_hotkey="f7", f4_hotkey="f8"))
+                self.assertEqual(k.bound, before)
+            finally:
+                k.close()
+
+
+class WindowTests(Files):
+    def setUp(self):
+        super().setUp()
+        self.root = ac.tk.Tk()
+        self.root.attributes("-alpha", 0)
+        self.addCleanup(self.cleanup)
+        patcher = patch.object(win, "monitors", return_value=SCREENS)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.keys = Mock()
+        self.keys.configure.return_value = 1
+        self.click = Mock()
+        self.app = ac.AutoClickerApp(self.root, self.folder, Mock(return_value=self.keys), self.click)
+        self.root.update()
+
+    def cleanup(self):
+        if not self.app.closing:
+            self.app.runner.stop()
+            self.root.after_cancel(self.app.poll_id)
+            self.root.destroy()
+
+    def test_restore_and_follow(self):
+        a = self.app
+        self.assertEqual(self.store.path.read_bytes(), self.raw)
+        self.assertEqual(a.current, "B")
+        self.assertEqual(a.loop_var.get(), "3")
+        self.assertIn("F8", a.start_btn.cget("text"))
+        a.mode_follow_rb.invoke()
+        self.assertNotIn("f2_hotkey", self.keys.configure.call_args.args[0])
+        self.assertFalse(a.loop_spin.instate(["disabled"]))
+        a.loop_var.set("4")
+        a.click_type_var.set("right")
+        a.mode_fixed_rb.invoke()
+        self.assertEqual(a.loop_var.get(), "3")
+        self.assertEqual(a.settings["follow"]["button"], "right")
+        self.assertEqual(a.settings["follow"]["loop_count"], 4)
+        self.assertEqual(a.click_type_var.get(), "left")
+
+    def test_minimize_and_restore(self):
+        a = self.app
+        a._toggle()
+        self.assertTrue(a.loop_spin.instate(["disabled"]))
+        self.root.iconify()
+        self.root.update()
+        self.assertTrue(a.minimized)
+        self.assertEqual(list(self.keys.configure.call_args.args[0]), ["panic_hotkey"])
+        self.root.after(90, self.root.quit)
+        self.root.mainloop()
+        self.root.deiconify()
+        self.root.update()
+        self.assertFalse(a.runner.busy)
+        self.assertIn("开始", a.start_btn.cget("text"))
+
+    def test_invalid_input_and_exit(self):
+        a = self.app
+        a.loop_var.set("0.5")
+        a._toggle()
+        self.assertFalse(a.runner.busy)
+        self.assertEqual(a.loop_var.get(), "3")
+        a._toggle()
+        a.interval_var.set("")
+        a._on_close()
+        if a.runner.busy:
+            self.root.mainloop()
+        self.assertFalse(a.runner.busy)
+        self.assertEqual(self.store.load()["B"]["interval"], 1.7)
+
+    def test_rapid_toggle_does_not_ignore_stop_or_restart(self):
+        a = self.app
+        for _ in range(3):
+            a.events.put((1, "f4_hotkey", time.monotonic()))
+        self.root.after(100, self.root.quit)
+        self.root.mainloop()
+        self.assertFalse(a.runner.busy)
+        self.assertLessEqual(self.click.call_count, 1)
+
+    def test_shutdown_during_write_error(self):
+        a = self.app
+        a._toggle()
+        with patch.object(a.profile_store, "save", side_effect=PermissionError), \
+                patch.object(ac.messagebox, "showwarning") as warning, self.assertLogs(level="WARNING"):
+            a._on_close()
+            if a.runner.busy:
+                self.root.mainloop()
+        self.assertFalse(a.runner.busy)
+        warning.assert_called_once()
+
+    def test_saved_keys_and_buttons(self):
+        a = self.app
+        with patch.object(a, "_dialog", side_effect=["f9", "f10"]):
+            a._change_key("f2_hotkey")
+            a._change_key("f4_hotkey")
+        data = a.settings_store.load()
+        self.assertEqual((data["f2_hotkey"], data["f4_hotkey"]), ("f9", "f10"))
+        a.click_type_var.set("right")
+        a.profile_var.set("A")
+        a._select()
+        self.assertEqual(self.store.load()["B"]["button"], "right")
+
+    def test_layout_prompt_and_invalid_point(self):
+        a = self.app
+        a._target()["layout"] = []
+        with patch.object(a, "_dialog", return_value=False):
+            a._toggle()
+        self.assertFalse(a.runner.busy)
+        a._target()["points"] = [[-9999, 0]]
+        a._toggle()
+        self.assertFalse(a.runner.busy)
+        self.click.assert_not_called()
