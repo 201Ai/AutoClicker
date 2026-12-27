@@ -1,15 +1,23 @@
 """Validated, versioned local storage with atomic writes and rolling backups."""
 import json
+import logging
 import math
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
 
-VERSION = "1.1.0"
-SCHEMA = 2
+VERSION = "1.2.2"
+SCHEMA = 3
 MAX_INTERVAL = 9999
 MAX_LOOP = 99999
+AUTO_BACKUP_INTERVAL_SECONDS = 30 * 60
+AUTO_BACKUP_RETRY_SECONDS = 60
+AUTO_BACKUP_COUNT = 5
+AUTO_BACKUP_DAYS = 7
+COLORS = {"蓝色": "#1763cf", "橙色": "#d74308", "绿色": "#037758"}
+MARKER_RADII = (15, 21, 28, 36)
 DEFAULT_KEYS = {"f2_hotkey": "f2", "f4_hotkey": "f4", "panic_hotkey": "ctrl+alt+esc"}
 
 
@@ -32,12 +40,53 @@ def options(data):
                       data.get("button", "left"))
 
 
+ACTIONS = {"": "跟随方案", "left": "左键", "right": "右键", "middle": "中键",
+           "double": "左键双击", "hold": "左键长按"}
+
+
+def point(value):
+    if isinstance(value, (tuple, list)) and len(value) == 2:
+        value = dict(x=value[0], y=value[1])
+    if not isinstance(value, dict) or not all(type(value.get(k)) is int and
+            -(2**31) <= value[k] < 2**31 for k in ("x", "y")):
+        raise ValueError("点位坐标应为整数")
+    p = dict({"interval": None, "button": "", "count": 1, "hold": .5}, **value)
+    if not isinstance(p["button"], str) or p["button"] not in ACTIONS:
+        raise ValueError("无效的点位动作")
+    if type(p["count"]) is not int or not 1 <= p["count"] <= MAX_LOOP:
+        raise ValueError("点位次数范围为 1 至 99999")
+    if p["interval"] is not None:
+        parameters(p["interval"], 0, "left")
+    parameters(p["hold"], 0, "left")
+    return p
+
+
+def limits(data):
+    if not isinstance(data, dict):
+        raise ValueError("停止条件格式错误")
+    origin = data.get("origin")
+    if origin is not None and (not isinstance(origin, list) or len(origin) != 2 or
+                               not all(type(n) is int for n in origin)):
+        raise ValueError("绑定原点无效")
+    values = {"delay": 0, "duration": 0, "max_clicks": 0, "until": "", "origin": None, **data}
+    for key in ("delay", "duration"):
+        n = values[key]
+        if type(n) not in (int, float) or not 0 <= n <= 86400:
+            raise ValueError("倒计时和时长范围为 0 至 86400 秒")
+    if type(values["max_clicks"]) is not int or not 0 <= values["max_clicks"] <= 999999999:
+        raise ValueError("点击上限应为 0 至 999999999 的整数")
+    clock = values["until"]
+    if not isinstance(clock, str) or (clock and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?", clock)):
+        raise ValueError("请按 24 小时制填写 HH:MM 或 HH:MM:SS")
+    return {k: values[k] for k in ("delay", "duration", "max_clicks", "until", "origin")}
+
+
 def decode(kind, data):
     if not isinstance(data, dict):
         raise ValueError("配置应为对象")
     # A legacy profile may itself be named "version".
     if "version" in data and not isinstance(data["version"], dict):
-        if data["version"] != SCHEMA or kind not in data or not isinstance(data[kind], dict):
+        if data["version"] not in (2, SCHEMA) or kind not in data or not isinstance(data[kind], dict):
             raise ValueError("不支持的配置版本")
         data = data[kind]
     if kind == "settings":
@@ -48,18 +97,32 @@ def decode(kind, data):
                 raise ValueError("设置字段格式错误")
         if type(data.get("topmost", True)) is not bool:
             raise ValueError("置顶设置格式错误")
-        return {**DEFAULT_KEYS, **data, "follow": options(data.get("follow", {}))}
+        follow = data.get("follow", {})
+        if data.get("unit", "秒") not in ("秒", "毫秒"):
+            raise ValueError("时间单位无效")
+        color = data.get("marker_color", "蓝色")
+        radius = data.get("radius", 21)
+        arrows, coords = data.get("arrows", True), data.get("coords", True)
+        if (not isinstance(color, str) or color not in COLORS or type(radius) is not int
+                or radius not in MARKER_RADII or type(arrows) is not bool or type(coords) is not bool):
+            raise ValueError("点位标记设置无效")
+        return {**{k: data.get(k, v) for k, v in DEFAULT_KEYS.items()},
+                "geo": data.get("geo", ""), "current_profile": data.get("current_profile", ""),
+                "unit": data.get("unit", "秒"), "mode": data.get("mode", "fixed"),
+                "topmost": data.get("topmost", True), "marker_color": color, "radius": radius,
+                "arrows": arrows, "coords": coords, "follow": {**options(follow), **limits(follow)}}
     result = {}
     for name, profile in data.items():
         if not name.strip() or not isinstance(profile, dict):
             raise ValueError("方案名称或结构无效")
         points = profile.get("points")
-        if not isinstance(points, list) or not all(
-            isinstance(p, list) and len(p) == 2 and all(type(n) is int and
-            -(2**31) <= n < 2**31 for n in p) for p in points
-        ):
-            raise ValueError("点位坐标格式错误")
-        result[name] = {**profile, **options(profile)}
+        if not isinstance(points, list):
+            raise ValueError("点位列表格式错误")
+        if not isinstance(profile.get("hotkey", ""), str):
+            raise ValueError("方案快捷键格式错误")
+        meta = {k: profile[k] for k in ("hotkey", "layout") if k in profile}
+        result[name] = {**meta, **options(profile), **limits(profile),
+                        "points": [point(p) for p in points]}
     return result
 
 
@@ -80,11 +143,138 @@ def atomic_write(path, payload):
         tmp.unlink(missing_ok=True)
 
 
+class IncompleteBackup(ValueError):
+    """A legacy single-file copy or a snapshot missing required data."""
+
+
+class Backups:
+    """One snapshot contains both stores. Only manage AutoClicker's own filenames."""
+    pattern = re.compile(r"(?:auto|manual|profiles|settings)-[0-9]+\.json|original-(?:profiles|settings)-[0-9]+\.bak")
+
+    def __init__(self, folder):
+        self.directory = Path(folder) / "backups"
+        self.last_backup = None
+
+    def _safe_directory(self):
+        return not self.directory.is_symlink() and not self.directory.is_junction()
+
+    def _safe(self, path):
+        return (path.parent == self.directory and self.pattern.fullmatch(path.name)
+                and self._safe_directory() and path.is_file() and not path.is_symlink())
+
+    def scan(self):
+        """Return restorable snapshots and cleanup candidates, newest first."""
+        if not self._safe_directory() or not self.directory.exists():
+            return [], []
+        files = sorted((p for p in self.directory.iterdir() if self._safe(p)),
+                       key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+        valid, stale = [], []
+        cutoff = time.time() - AUTO_BACKUP_DAYS * 86400
+        count = 0
+        for path in files:
+            try:
+                self.read(path)
+            except IncompleteBackup:
+                stale.append(path)
+                continue
+            except (OSError, ValueError, RecursionError):
+                # Keep files we cannot inspect, including snapshots from a newer version.
+                logging.warning("跳过无法验证的备份 %s", path.name)
+                continue
+            valid.append(path)
+            if not path.name.startswith("manual-"):
+                count += 1
+                if path != valid[0] and (count > AUTO_BACKUP_COUNT or path.stat().st_mtime < cutoff):
+                    stale.append(path)
+        return valid, stale
+
+    def delete(self, path):
+        if not self._safe(path):
+            raise ValueError("请重新选择有效的备份")
+        path.unlink()
+
+    def clean(self):
+        try:
+            _, stale = self.scan()
+            for path in stale:
+                self.delete(path)
+        except (OSError, ValueError):
+            logging.warning("自动清理备份失败", exc_info=True)
+
+    def save(self, profiles, settings, *, manual=False):
+        doc = {"version": SCHEMA, "profiles": profiles, "settings": settings}
+        data = {key: decode(key, doc) for key in ("profiles", "settings")}
+        payload = json.dumps({"version": SCHEMA, **data}, ensure_ascii=False,
+                             allow_nan=False, indent=2).encode("utf-8")
+        self.directory.mkdir(exist_ok=True)
+        if not self._safe_directory():
+            raise ValueError("备份目录不能是链接")
+        kind = "manual" if manual else "auto"
+        path = self.directory / f"{kind}-{time.time_ns()}.json"
+        if os.path.lexists(path):
+            raise FileExistsError("备份文件已存在")
+        atomic_write(path, payload)
+        if self.read(path) != data:
+            raise ValueError("备份校验失败")
+        self.last_backup = time.monotonic()
+        self.clean()
+        return path
+
+    def read(self, path):
+        if not self._safe(path):
+            raise ValueError("备份不存在或路径无效")
+        try:
+            doc = json.loads(path.read_bytes().decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise IncompleteBackup("备份损坏") from exc
+        if not isinstance(doc, dict):
+            raise IncompleteBackup("备份不完整")
+        if type(doc.get("version")) is int and doc["version"] > SCHEMA:
+            raise ValueError("不支持的备份版本")
+        self._check_contents(doc)
+        if doc.get("version") != SCHEMA:
+            raise ValueError("不支持的备份版本")
+        return {key: decode(key, doc) for key in ("profiles", "settings")}
+
+    @staticmethod
+    def _check_contents(data):
+        if not all(isinstance(data.get(k), dict) for k in ("profiles", "settings")):
+            raise IncompleteBackup("备份不完整")
+        # Earlier full manual backups used defaults for the unit and marker appearance.
+        required = (*DEFAULT_KEYS, "follow", "mode", "geo", "current_profile", "topmost")
+        if not all(key in data["settings"] for key in required):
+            raise IncompleteBackup("备份设置不完整")
+
+    def restore(self, data, stores, *, recovery=False):
+        self._check_contents(data)
+        # Validate both files before the first write. Roll back if the second write fails.
+        pending = [(stores[k], stores[k].encode(data[k])) for k in ("profiles", "settings")]
+        for store, _ in pending:
+            store.check_disk(recovery=recovery)
+        changed = []
+        try:
+            for store, payload in pending:
+                before = store.previous
+                store.write(payload, recovery=recovery)
+                if before != store.previous:
+                    changed.append((store, before))
+        except (OSError, ValueError):
+            for store, before in reversed(changed):
+                store.check_disk(recovery=recovery)
+                if before is None:
+                    store.path.unlink()
+                else:
+                    atomic_write(store.path, before)
+                store.previous = before
+            raise
+        for store, _ in pending:
+            store.locked = False
+
+
 class Store:
     def __init__(self, folder, kind):
         self.kind = kind
         self.path = Path(folder) / (kind + ".json")
-        self.backups = self.path.parent / "backups"
         self.previous = None
         self.locked = True
 
@@ -101,43 +291,28 @@ class Store:
         self.locked = False
         return data
 
-    def history(self):
-        return sorted(self.backups.glob(self.kind + "-*.json"), reverse=True)
-
-    def recover(self, backup):
-        raw = backup.read_bytes()
-        data = self.parse(raw)
-        # Never discard a damaged original, even on explicit recovery.
-        if self.previous is not None:
-            self.backups.mkdir(exist_ok=True)
-            atomic_write(self.backups / f"original-{self.kind}-{time.time_ns()}.bak", self.previous)
-        self.locked = False
-        try:
-            self.save(data, restoring=True)
-        except (ValueError, OSError):
-            self.locked = True
-            raise
-        return data
-
-    def save(self, data, restoring=False):
-        if self.locked:
-            raise ValueError(f"{self.path.name} 已保护，无法写入")
+    def encode(self, data):
         payload = json.dumps({"version": SCHEMA, self.kind: data}, ensure_ascii=False,
                              allow_nan=False, indent=2).encode("utf-8")
         self.parse(payload)
+        return payload
+
+    def check_disk(self, *, recovery=False):
+        if self.locked and not recovery:
+            raise ValueError(f"{self.path.name} 已保护，无法写入")
         try:
             disk = self.path.read_bytes()
         except FileNotFoundError:
             disk = None
         if disk != self.previous:
             raise ValueError(f"{self.path.name} 已被外部修改，请重新加载")
-        if disk == payload:
+
+    def save(self, data):
+        self.write(self.encode(data))
+
+    def write(self, payload, *, recovery=False):
+        self.check_disk(recovery=recovery)
+        if self.previous == payload:
             return
-        if disk is not None and not restoring:
-            self.parse(disk)
-            self.backups.mkdir(exist_ok=True)
-            atomic_write(self.backups / f"{self.kind}-{time.time_ns()}.json", disk)
-            for old in self.history()[10:]:
-                old.unlink(missing_ok=True)
         atomic_write(self.path, payload)
         self.previous = payload

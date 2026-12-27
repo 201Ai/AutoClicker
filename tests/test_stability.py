@@ -1,6 +1,7 @@
 """Run on Windows with python -m unittest discover -s tests -v.
 No mouse input, global hotkey registration or access to user profiles.
 """
+import gc
 import json
 import tempfile
 import threading
@@ -36,15 +37,14 @@ class Files(unittest.TestCase):
 
 
 class StorageTests(Files):
-    def test_migration_and_rotation(self):
+    def test_migration_and_edits_do_not_create_partial_backups(self):
         data = self.store.load()
         self.store.save(data)
-        self.assertEqual(self.store.history()[0].read_bytes(), self.raw)
         for i in range(14):
             data["A"]["loop_count"] = i
             self.store.save(data)
-        self.assertEqual(len(self.store.history()), 10)
-        self.assertEqual(self.store.load()["B"]["points"], [[-200, 300]])
+        self.assertFalse((self.folder / "backups").exists())
+        self.assertEqual(self.store.load()["B"]["points"], [dict(x=-200, y=300, count=1, button="", interval=None, hold=.5)])
 
     def test_bad_config_cannot_be_overwritten(self):
         self.store.save(self.store.load())
@@ -54,9 +54,6 @@ class StorageTests(Files):
         with self.assertRaises(ValueError):
             self.store.save({})
         self.assertEqual(self.store.path.read_bytes(), b"{bad")
-        restored = self.store.recover(self.store.history()[0])
-        self.assertEqual(restored["B"]["loop_count"], 3)
-        self.assertEqual(next(self.store.backups.glob("*.bak")).read_bytes(), b"{bad")
 
     def test_write_failure_and_external_change(self):
         data = self.store.load()
@@ -141,13 +138,21 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(r.finish(), "已紧急停止")
 
     def test_compensate_overhead_without_burst(self):
-        event = Mock()
-        event.is_set.return_value = False
-        event.wait.return_value = False
-        r = Runner(Mock(), lambda: SCREENS, Mock(side_effect=[1, 1.01, 2, 2.1, 3]))
-        r._loop(Task((), .05, 3, "left", SCREENS), event)
-        self.assertAlmostEqual(event.wait.call_args_list[0].args[0], .04)
-        self.assertAlmostEqual(event.wait.call_args_list[1].args[0], .05)
+        now = [0.]
+        overhead = iter((.01, .1, .01))
+        starts = []
+        def click(*args):
+            starts.append(now[0])
+            now[0] += next(overhead)
+        def wait(delay):
+            now[0] += delay
+        r = Runner(click, lambda: SCREENS, lambda: now[0])
+        r.event = threading.Event()
+        r.task = Task((), .05, 3, "left", SCREENS)
+        r.event.wait = wait
+        r._loop(r.task, r.event)
+        self.assertAlmostEqual(starts[1]-starts[0], .05)
+        self.assertAlmostEqual(starts[2]-starts[1], .15)
 
 
 class HotkeyTests(unittest.TestCase):
@@ -175,6 +180,7 @@ class HotkeyTests(unittest.TestCase):
 class WindowTests(Files):
     def setUp(self):
         super().setUp()
+        self.addCleanup(self.collect_ui)
         self.root = ac.tk.Tk()
         self.root.attributes("-alpha", 0)
         self.addCleanup(self.cleanup)
@@ -192,6 +198,10 @@ class WindowTests(Files):
             self.app.runner.stop()
             self.root.after_cancel(self.app.poll_id)
             self.root.destroy()
+
+    def collect_ui(self):
+        self.gui = self.app = self.root = self.keys = self.click = None
+        gc.collect()
 
     def test_restore_and_follow(self):
         a = self.app
