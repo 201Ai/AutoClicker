@@ -2,13 +2,14 @@
 profiles.json
 settings.json
 
-# Python 缓存
+# Python 虚拟环境和缓存
+.venv/
 __pycache__/
 *.pyc
 
-# 打包中间产物
+# PyInstaller 构建和发布产物
 build/
+dist/
 *.spec
-
-# 打包输出目录（体积大，下载源码自己打包即可）
-AutoClicker/
+/AutoClicker/
+/AutoClicker-*.zip
