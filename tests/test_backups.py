@@ -75,9 +75,9 @@ class BackupTests(unittest.TestCase):
 
     def test_same_payload_and_restore_for_both_kinds(self):
         self.profiles["B"] = dict(points=[], hotkey="alt+1", duration=33)
-        self.settings.update(mode="follow", current_profile="B", unit="毫秒", topmost=False,
+        self.settings.update(mode="follow", current_profile="B", marker_opacity=0, topmost=False,
                              marker_color="绿色", radius=36, arrows=False, coords=False)
-        self.settings["follow"]["loop_count"] = 22
+        self.settings["follow"]["max_clicks"] = 22
         auto = self.manager.save(self.profiles, self.settings)
         manual = self.manager.save(self.profiles, self.settings, manual=True)
         self.assertEqual(auto.read_bytes(), manual.read_bytes())
@@ -118,7 +118,7 @@ class BackupTests(unittest.TestCase):
         stamp = time.time() - 9 * 86400
         os.utime(auto, (stamp, stamp))
         legacy = json.loads(auto.read_bytes())
-        for field in ("marker_color", "radius", "arrows", "coords"):
+        for field in ("marker_color", "marker_opacity", "radius", "arrows", "coords"):
             del legacy["settings"][field]
         manual = self.manager.directory / "manual-1.json"
         manual.write_text(json.dumps(legacy))

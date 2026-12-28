@@ -66,7 +66,7 @@ def key_code(text):
     if key not in VK or len(set(mods)) != len(mods) or not set(mods) <= MODS.keys():
         raise ValueError("请选择一个功能键或有效的组合键")
     if not mods and len(key) == 1:
-        raise ValueError("字母和数字请配合修饰键使用")
+        raise ValueError("字母或数字需搭配 Ctrl、Alt、Shift 或 Win 使用")
     return sum(MODS[m] for m in mods), VK[key]
 
 
@@ -79,7 +79,7 @@ def key_name(code):
 def check_keys(keys):
     codes = {action: key_code(key) for action, key in keys.items()}
     if len(set(codes.values())) != len(codes):
-        raise ValueError("快捷键不能重复")
+        raise ValueError("热键已占用，请选择其他按键")
     return codes
 
 
@@ -102,7 +102,7 @@ class Hotkeys:
         try:
             error, revision = reply.get(timeout=2)
         except queue.Empty:
-            raise RuntimeError("快捷键服务无响应") from None
+            raise RuntimeError("热键服务无响应") from None
         if error:
             raise ValueError(error)
         return revision
@@ -119,7 +119,7 @@ class Hotkeys:
             if not user.RegisterHotKey(None, self.serial, MOD_NOREPEAT | mods, vk):
                 for ident in added.values():
                     user.UnregisterHotKey(None, ident)
-                return f"{key_name(code).upper()} 注册失败，请检查是否被占用"
+                return f"{key_name(code).upper()} 设置失败，请检查该热键是否被占用"
             added[code] = self.serial
         for code in self.bound.keys() - set(codes.values()):
             user.UnregisterHotKey(None, self.bound.pop(code))

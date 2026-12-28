@@ -44,7 +44,7 @@ class StorageTests(Files):
             data["A"]["loop_count"] = i
             self.store.save(data)
         self.assertFalse((self.folder / "backups").exists())
-        self.assertEqual(self.store.load()["B"]["points"], [dict(x=-200, y=300, count=1, button="", interval=None, hold=.5)])
+        self.assertEqual(self.store.load()["B"]["points"], [dict(x=-200, y=300, count=1, button="left", interval=1.7, hold=.5)])
 
     def test_bad_config_cannot_be_overwritten(self):
         self.store.save(self.store.load())
@@ -211,13 +211,15 @@ class WindowTests(Files):
         self.assertIn("F8", a.start_btn.cget("text"))
         a.mode_follow_rb.invoke()
         self.assertNotIn("f2_hotkey", self.keys.configure.call_args.args[0])
-        self.assertFalse(a.loop_spin.instate(["disabled"]))
+        self.assertTrue(a.loop_spin.instate(["disabled"]))
+        self.assertEqual(a.loop_var.get(), "0")
         a.loop_var.set("4")
         a.click_type_var.set("right")
         a.mode_fixed_rb.invoke()
         self.assertEqual(a.loop_var.get(), "3")
         self.assertEqual(a.settings["follow"]["button"], "right")
-        self.assertEqual(a.settings["follow"]["loop_count"], 4)
+        self.assertEqual(a.settings["follow"]["loop_count"], 0)
+        self.assertFalse(a.loop_spin.instate(["disabled"]))
         self.assertEqual(a.click_type_var.get(), "left")
 
     def test_minimize_and_restore(self):

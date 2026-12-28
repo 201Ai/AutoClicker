@@ -1,4 +1,4 @@
-"""Editors for actions, stop rules and non-activating desktop markers."""
+"""Point and marker editors with non-activating desktop overlays."""
 import ctypes as c
 import math
 import tkinter as tk
@@ -6,24 +6,23 @@ from tkinter import ttk, simpledialog, messagebox
 from decimal import Decimal, InvalidOperation
 
 import windows_input as win
-from storage import ACTIONS, point, limits
+from storage import ACTIONS, COLORS, MAX_INTERVAL, MAX_RADIUS, MIN_RADIUS, point, read_count
 from runner import Halt
 
 KEEP = "不修改"
 
 
-def fmt(n, unit):
-    d = Decimal(str(n)) * (1000 if unit == "毫秒" else 1)
-    return format(d.normalize(), "f")
+def fmt(n):
+    return format(Decimal(str(n)).normalize(), "f")
 
 
-def seconds(text, unit):
+def seconds(text):
     try:
-        value = float(Decimal(text.strip()) / (1000 if unit == "毫秒" else 1))
+        value = float(Decimal(text.strip()))
     except (InvalidOperation, OverflowError):
-        raise ValueError("请输入有效的点击间隔") from None
+        raise ValueError("请用秒填写有效的运行后暂停时间") from None
     if not math.isfinite(value):
-        raise ValueError("请输入有效的点击间隔")
+        raise ValueError("请用秒填写有效的运行后暂停时间")
     return value
 
 
@@ -76,8 +75,8 @@ class Form(simpledialog.Dialog):
 
 
 class PointForm(Form):
-    def __init__(self, parent, rows, unit, capture):
-        self.rows, self.unit, self.capture = rows, unit, capture
+    def __init__(self, parent, rows, capture):
+        self.rows, self.capture = rows, capture
         self.batch = len(rows) > 1
         self.pending = None
         super().__init__(parent, f"批量编辑 {len(rows)} 个点位" if self.batch else "编辑点位")
@@ -94,15 +93,15 @@ class PointForm(Form):
         choices = list(ACTIONS.values())
         if self.batch:
             choices.insert(0, KEEP)
-        self.action = self.field("动作", KEEP if self.batch else ACTIONS[p["button"]], choices)
-        self.count = self.field("执行次数", "" if self.batch else p["count"])
-        default = "" if p["interval"] is None else fmt(p["interval"], self.unit)
-        self.interval = self.field("间隔（"+self.unit+"）", "" if self.batch else default)
+        self.action = self.field("左键/右键", KEEP if self.batch else ACTIONS[p["button"]], choices)
+        self.count = self.field("点击次数", "" if self.batch else p["count"])
+        default = fmt(p["interval"])
+        self.interval = self.field("运行后暂停时间（秒）", "" if self.batch else default)
         self.hold = self.field("长按时长（秒）", "" if self.batch else p["hold"])
         self.hold_entry = self.inputs[str(self.hold)]
         self.action.trace_add("write", self._hold_state)
         self._hold_state()
-        text = "留空不修改。间隔填 0 可恢复跟随方案。" if self.batch else "间隔留空时跟随方案。长按仅适用于左键长按。"
+        text = "数值留空时保留各点位原值。" if self.batch else "选择“左键长按”后可设置长按时长。"
         ttk.Label(self.panel, text=text, foreground="#475569").pack(pady=6)
 
     def _hold_state(self, *_):
@@ -138,35 +137,93 @@ class PointForm(Form):
             raise ValueError("请等待重新采集完成")
         changes = {}
         if not self.batch:
-            changes.update(x=int(self.x.get()), y=int(self.y.get()))
+            try:
+                changes.update(x=int(self.x.get()), y=int(self.y.get()))
+            except ValueError:
+                raise ValueError("X、Y 坐标须为整数") from None
         if self.action.get() != KEEP:
             changes["button"] = next(k for k, v in ACTIONS.items() if v == self.action.get())
         if self.count.get().strip() or not self.batch:
-            changes["count"] = int(self.count.get())
+            changes["count"] = read_count(self.count.get())
         if not self.hold_entry.instate(["disabled"]) and (self.hold.get().strip() or not self.batch):
-            changes["hold"] = float(self.hold.get())
+            try:
+                changes["hold"] = float(self.hold.get())
+            except ValueError:
+                raise ValueError("长按时长请填写秒数") from None
+            if not .05 <= changes["hold"] <= MAX_INTERVAL:
+                raise ValueError("长按时长须在 0.05 至 9999 秒之间")
         raw = self.interval.get().strip()
         if raw or not self.batch:
-            changes["interval"] = None if not raw or (self.batch and raw == "0") else seconds(raw, self.unit)
+            changes["interval"] = seconds(raw)
         return [point({**row, **changes}) for row in self.rows]
 
 
-class LimitsForm(Form):
-    def __init__(self, parent, data):
-        self.data = limits(data)
-        super().__init__(parent, "启动及停止条件")
+class MarkerForm(Form):
+    def __init__(self, parent, settings, preview):
+        self.settings = settings
+        self.preview = preview
+        self.pending = None
+        super().__init__(parent, "标记设置")
 
     def fields(self):
-        self.delay = self.field("启动倒计时（秒）", self.data["delay"])
-        self.duration = self.field("运行时长（秒）", self.data["duration"])
-        self.count = self.field("累计点击上限", self.data["max_clicks"])
-        self.until = self.field("今日停止时间", self.data["until"])
-        ttk.Label(self.panel, text="数字填 0 关闭，时间留空关闭（HH:MM:SS）。\n倒计时不计入时长。最先达到的条件生效。").pack(pady=7)
+        self.variables = {}
+        self.swatches = []
+        colors = self._row("标记颜色")
+        color = tk.StringVar(self, self.settings["marker_color"])
+        self.variables["marker_color"] = color
+        side = round(self.winfo_fpixels("0.14i"))
+        for name, hex_color in COLORS.items():
+            image = tk.PhotoImage(master=self, width=side, height=side)
+            image.put(hex_color, to=(0, 0, side, side))
+            self.swatches.append(image)
+            ttk.Radiobutton(colors, text=name, image=image, compound="left", variable=color,
+                            value=name).pack(side="left", padx=(0, 16))
+
+        self._slider("透明度", "marker_opacity", 0, 100, "%")
+        self._slider("半径（像素）", "radius", MIN_RADIUS, MAX_RADIUS, "")
+        for label, key in (("顺序箭头", "arrows"), ("屏幕坐标", "coords")):
+            row = self._row(label)
+            var = tk.BooleanVar(self, self.settings[key])
+            self.variables[key] = var
+            for text, state in (("显示", True), ("隐藏", False)):
+                ttk.Radiobutton(row, text=text, variable=var, value=state).pack(side="left", padx=(0, 24))
+        for var in self.variables.values():
+            var.trace_add("write", self._changed)
+
+    def _row(self, label):
+        row = ttk.Frame(self.panel)
+        row.pack(fill="x", pady=7)
+        ttk.Label(row, text=label, width=13).pack(side="left")
+        return row
+
+    def _slider(self, label, key, low, high, suffix):
+        row = self._row(label)
+        var = tk.IntVar(self, self.settings[key])
+        self.variables[key] = var
+        value = ttk.Label(row, width=5, anchor="e")
+        value.pack(side="right")
+        tk.Scale(row, from_=low, to=high, resolution=1, orient="horizontal", showvalue=False,
+                 variable=var, highlightthickness=0, borderwidth=0).pack(fill="x", expand=True)
+        def refresh(*_):
+            value.config(text=f"{var.get()}{suffix}")
+        refresh()
+        var.trace_add("write", refresh)
 
     def values(self):
-        return limits(dict(delay=float(self.delay.get()), duration=float(self.duration.get()),
-                           max_clicks=int(self.count.get()), until=self.until.get().strip(),
-                           origin=self.data["origin"]))
+        return {k: var.get() for k, var in self.variables.items()}
+
+    def _changed(self, *_):
+        if self.pending is None:
+            self.pending = self.after(30, self._preview)
+
+    def _preview(self):
+        self.pending = None
+        self.preview(self.values())
+
+    def destroy(self):
+        if self.pending is not None:
+            self.after_cancel(self.pending)
+        super().destroy()
 
 
 class Overlay:
@@ -178,20 +235,28 @@ class Overlay:
             item.destroy()
         self.windows.clear()
 
-    def show(self, root, coords, selected, color, radius, arrows, labels=True):
-        self.hide()
-        for l, t, r, b, *_ in win.monitors():
-            overlay = tk.Toplevel(root)
-            self.windows.append(overlay)
-            overlay.withdraw()
-            overlay.overrideredirect(True)
-            overlay.attributes("-topmost", True)
-            bg = "#010203"
-            overlay.attributes("-transparentcolor", bg)
+    def show(self, root, coords, selected, settings):
+        color = COLORS[settings["marker_color"]]
+        radius = settings["radius"]
+        monitors = win.monitors()
+        if len(self.windows) != len(monitors):
+            self.hide()
+        for index, (l, t, r, b, *_) in enumerate(monitors):
+            if index == len(self.windows):
+                overlay = tk.Toplevel(root)
+                self.windows.append(overlay)
+                overlay.withdraw()
+                overlay.overrideredirect(True)
+                overlay.attributes("-topmost", True, "-transparentcolor", "#010203")
+                canvas = tk.Canvas(overlay, bg="#010203", highlightthickness=0)
+                canvas.pack(fill="both", expand=True)
+            else:
+                overlay = self.windows[index]
+                canvas = overlay.winfo_children()[0]
+                canvas.delete("all")
+            overlay.attributes("-alpha", settings["marker_opacity"] / 100)
             overlay.geometry(f"{r-l}x{b-t}+{l}+{t}")
-            canvas = tk.Canvas(overlay, bg=bg, highlightthickness=0)
-            canvas.pack(fill="both", expand=True)
-            if arrows:
+            if settings["arrows"]:
                 for (x, y), (xx, yy) in zip(coords, coords[1:]):
                     dist = math.hypot(xx-x, yy-y)
                     if dist > 2*radius:
@@ -205,7 +270,7 @@ class Overlay:
                                    width=5 if i in selected else 2)
                 canvas.create_text(x, y, text=str(i+1), fill="white",
                                    font=("Segoe UI", -radius, "bold"))
-                if labels and 0 <= x < r-l and 0 <= y < b-t:
+                if settings["coords"] and 0 <= x < r-l and 0 <= y < b-t:
                     cy = y + radius + 17 if y + radius + 34 < b-t else y - radius - 17
                     tag = canvas.create_text(min(max(x, 70), r-l-70), cy,
                                              text=f"({x+l}, {y+t})", fill="white",
@@ -218,5 +283,6 @@ class Overlay:
             hwnd = c.c_void_p(win.user.GetAncestor(overlay.winfo_id(), 2))
             style = win.user.GetWindowLongW(hwnd, -20)
             win.user.SetWindowLongW(hwnd, -20, style | 0x08080020)
-            overlay.deiconify()
+            if overlay.state() == "withdrawn":
+                overlay.deiconify()
             win.user.SetWindowPos(hwnd, -1, l, t, r-l, b-t, 0x0010)

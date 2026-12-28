@@ -18,10 +18,18 @@ LAYOUT = ((-1920, 0, 0, 1080, 144, 144), (0, 0, 1920, 1080, 96, 96))
 
 
 class TestOptions(unittest.TestCase):
-    def test_conversion(self):
+    def test_seconds_and_old_display_unit(self):
         for n in (.05, .1275, 1, 9999):
-            self.assertEqual(seconds(fmt(n, "毫秒"), "毫秒"), n)
-        self.assertEqual(fmt(.05, "毫秒"), "50")
+            self.assertEqual(seconds(fmt(n)), n)
+        old = decode("settings", dict(unit="毫秒", follow=dict(interval=.25, loop_count=8)))
+        self.assertEqual(old["follow"]["interval"], .25)
+        self.assertEqual(old["follow"]["loop_count"], 0)
+        self.assertEqual((old["marker_opacity"], old["radius"]), (100, 21))
+        self.assertNotIn("unit", old)
+        for key, bad in (("marker_opacity", -1), ("marker_opacity", 101), ("marker_opacity", .5),
+                         ("radius", 14), ("radius", 37), ("radius", True)):
+            with self.assertRaises(ValueError):
+                decode("settings", {key: bad})
 
     def test_order(self):
         self.assertEqual(reorder(list("abcde"), [1, 3], 5), (list("acebd"), [3, 4]))
@@ -60,7 +68,7 @@ class TestTasks(unittest.TestCase):
 
     def test_double_repetitions_and_cap(self):
         self.start((Step((-22, 8), .05, "right", 2), Step((23, 1), .05, "double", 2)), max_clicks=5)
-        self.assertIn("上限", self.finish())
+        self.assertIn("累计点击次数", self.finish())
         self.assertEqual(self.clicks, [((-22, 8), "right")]*2 + [((23, 1), "left")]*3)
 
     def test_stop_countdown_never_clicks(self):
@@ -81,12 +89,33 @@ class TestTasks(unittest.TestCase):
 
     def test_absolute_deadline_during_delay(self):
         self.start(delay=20, deadline=time.time()+.12)
-        self.assertIn("指定时间", self.finish())
+        self.assertIn("今日停止时间", self.finish())
+        self.assertFalse(self.clicks)
+
+    def test_follow_edge_reentry(self):
+        guard = Mock()
+        guard.follow_hit.side_effect = [None, None] + [(12, (100, 200))] * 4
+        self.start(guard=guard, max_clicks=1)
+        self.assertIn("累计点击次数", self.finish())
+        self.assertEqual(self.clicks, [(None, "left")])
+
+    def test_follow_edge_timeout(self):
+        guard = Mock()
+        guard.follow_hit.return_value = None
+        self.start(guard=guard)
+        self.assertIn("持续越界", self.finish())
+        self.assertFalse(self.clicks)
+
+    def test_focus_loss_during_grace(self):
+        guard = Mock()
+        guard.follow_hit.side_effect = [None, Halt("目标窗口失焦")]
+        self.start(guard=guard)
+        self.assertIn("失焦", self.finish())
         self.assertFalse(self.clicks)
 
     def test_duration(self):
         self.start((Step((5, 5), 20, "right"),), duration=.1)
-        self.assertIn("时长", self.finish())
+        self.assertIn("运行时间", self.finish())
         self.assertEqual(len(self.clicks), 1)
 
     def test_obstruction_ends_task(self):
@@ -128,6 +157,9 @@ class TestTasks(unittest.TestCase):
             self.start((Step((12, 30), 5, "left"),))
             time.sleep(.1)
             coords[0] += 1
+            time.sleep(.08)
+            self.assertTrue(self.runner.thread.is_alive())
+            coords[0] += tw.MOUSE_STOP_RADIUS_PX
             self.assertIn("鼠标移动", self.finish())
             mouse.click.assert_called_once()
             self.assertFalse(self.runner.busy)
@@ -150,6 +182,9 @@ class TestTarget(unittest.TestCase):
         with patch.object(tw, "user") as user:
             user.GetForegroundWindow.return_value = 33
             user.GetCursorPos.return_value = True  # reports (0, 0)
+            tw.InputCheck((4, 0), False)()
+            with self.assertRaisesRegex(Halt, "鼠标移动"):
+                tw.InputCheck((3, 3), False)()
             with self.assertRaisesRegex(Halt, "鼠标移动"):
                 tw.InputCheck((-123, 13), False)()
             follow = tw.InputCheck(None, False)
@@ -157,6 +192,35 @@ class TestTarget(unittest.TestCase):
             user.GetForegroundWindow.return_value = 35
             with self.assertRaisesRegex(Halt, "失焦"):
                 follow()
+
+    def test_follow_bounds_and_obstruction(self):
+        with patch.object(tw, "pid", return_value=10), patch.object(tw, "user") as user, \
+                patch.object(tw, "geometry", return_value=((100, 200), (100, 100, 96))), \
+                patch.object(tw, "cursor_position") as cursor:
+            target = tw.Target(11, "demo")
+            user.GetForegroundWindow.return_value = user.GetAncestor.return_value = 11
+            user.WindowFromPoint.return_value = 12
+            cursor.return_value = (199, 299)
+            hit = target.follow_hit()
+            self.assertEqual(hit, (12, (199, 299)))
+            def bounds(_, rect):
+                rect._obj.right = rect._obj.bottom = 400
+                return True
+            user.GetClientRect.side_effect = bounds
+            for xy in [(94, 200), (205, 299), (100, 194), (199, 305)]:
+                cursor.return_value = xy
+                self.assertIsNone(target.follow_hit())
+                self.assertFalse(target.click_client(hit, "left"))
+            user.PostMessageW.assert_not_called()
+            for xy in [(93, 200), (206, 299), (204, 304)]:
+                cursor.return_value = xy
+                with self.assertRaisesRegex(Halt, "越界"):
+                    target.follow_hit()
+            cursor.return_value = (199, 299)
+            user.GetAncestor.return_value = 13
+            with self.assertRaisesRegex(Halt, "遮挡"):
+                target.click_client(hit, "right")
+            user.PostMessageW.assert_not_called()
 
     def test_guard(self):
         with patch.object(tw, "pid", return_value=10) as proc, patch.object(tw, "user") as user, \
@@ -203,22 +267,67 @@ class TestUI(unittest.TestCase):
         self.gui = self.app = self.root = self.keys = self.click = None
         gc.collect()
 
-    def test_copy_rename_edit(self):
+    def test_selected_and_new_points_are_independent(self):
         a = self.gui
-        with patch.object(a, "_dialog", side_effect=["Copy", "New"]):
-            a._profile("copy")
+        with patch.object(a, "_dialog", return_value="New"):
             a._profile("rename")
-        self.assertNotIn("hotkey", a._target())
         self.assertEqual(a.current, "New")
         a.tree.selection_set("0")
-        a._edit("copy")
-        a._edit("paste")
-        self.assertEqual(len(a._target()["points"]), 3)
+        a.count_var.set("3")
+        a.loop_var.set("2")
+        a.interval_var.set("0.7")
+        a.click_type_var.set("right")
+        a.rule_vars["duration"].set("10")
+        a.rule_vars["until"].set("20:45")
+        a.apply_btn.invoke()
+        a.count_var.set("5")
+        a._capture((10, 20))
+        rows = a.profile_store.load()["New"]["points"]
+        self.assertEqual([p["count"] for p in rows], [3, 1, 5])
+        self.assertEqual(a.profile_store.load()["New"]["loop_count"], 2)
+        self.assertEqual([p["interval"] for p in rows], [.7, .05, .7])
+        self.assertEqual([p["button"] for p in rows], ["right", "left", "right"])
+        self.assertEqual(a._target()["duration"], 10)
+        self.assertEqual(a._target()["until"], "20:45")
         a._edit("undo")
-        a.tree.selection_set("1")
-        a._edit("up")
-        self.assertEqual(a._target()["points"][0]["x"], 4)
-        self.assertEqual(a.profiles["A"]["points"][0]["x"], 2)
+        a._edit("undo")
+        self.assertEqual(a._target()["points"][0]["button"], "left")
+
+    def test_point_and_loop_counts(self):
+        a = self.gui
+        a.count_var.set("0")
+        a._capture((30, 20))
+        self.assertEqual(len(a._target()["points"]), 2)
+        self.assertIn("点击次数", a.status_label.cget("text"))
+        a.loop_var.set("2")
+        a.count_var.set("3")
+        a.tree.selection_set("0")
+        a.apply_btn.invoke()
+        a.mode_follow_rb.invoke()
+        self.assertTrue(a.count_spin.instate(["disabled"]))
+        self.assertTrue(a.loop_spin.instate(["disabled"]))
+        a.mode_fixed_rb.invoke()
+        self.assertEqual(a.count_var.get(), "3")
+        self.assertEqual(a.loop_var.get(), "2")
+        a._toggle()
+        a.runner.thread.join(2)
+        self.assertEqual(a.runner.finish(), "已完成")
+        self.assertEqual(self.click.call_count, 8)
+
+    def test_pin_toggle_and_backup_restore(self):
+        a = self.gui
+        a._save_backup()
+        saved = a.backups.scan()[0][0]
+        a.pin.icon.event_generate("<ButtonRelease-1>", x=8, y=8)
+        self.root.update()
+        self.assertFalse(self.root.attributes("-topmost"))
+        self.assertFalse(a.settings_store.load()["topmost"])
+        with patch.object(a, "_dialog", return_value=saved):
+            a._restore_backup()
+        self.root.update()
+        self.assertTrue(self.root.attributes("-topmost"))
+        self.assertTrue(a.settings_store.load()["topmost"])
+        self.assertTrue(a.pin.window.winfo_ismapped())
 
     def test_shortcut_only_switch(self):
         a = self.gui
@@ -229,28 +338,82 @@ class TestUI(unittest.TestCase):
         self.assertFalse(a.runner.busy)
         self.click.assert_not_called()
 
-    def test_single_and_round(self):
+    def test_selection_does_not_limit_run(self):
         a = self.gui
         a.tree.selection_set("1")
-        a._toggle("single")
-        self.root.after(160, self.root.quit)
+        a.loop_var.set("1")
+        a._toggle()
+        self.root.after(230, self.root.quit)
         self.root.mainloop()
-        self.assertEqual(self.click.call_count, 1)
-        self.assertEqual(self.click.call_args.args[0], (4,5))
-        a._toggle("round")
-        self.root.after(200, self.root.quit)
-        self.root.mainloop()
-        self.assertEqual(self.click.call_count, 3)
-        self.assertEqual(a._target()["loop_count"], 0)
+        self.assertEqual(self.click.call_count, 2)
 
-    def test_units_and_follow(self):
+    def test_follow_count_locks_and_stop_total(self):
         a = self.gui
-        a.units.set("毫秒")
-        a._convert()
-        self.assertEqual(a.interval_var.get(), "50")
+        a.loop_var.set("5")
+        a.count_var.set("3")
         a.mode_follow_rb.invoke()
-        self.assertEqual(a.interval_var.get(), "500")
-        self.assertEqual(a._read_fields()["interval"], .5)
+        self.assertEqual((a.interval_var.get(), a.loop_var.get(), a.count_var.get()), ("0.5", "0", "1"))
+        self.assertTrue(a.loop_spin.instate(["disabled"]))
+        self.assertTrue(a.count_spin.instate(["disabled"]))
+        self.assertTrue(a.apply_btn.instate(["disabled"]))
+        a.rule_vars["max_clicks"].set("2")
+        a.interval_var.set("0.05")
+        a.click_type_var.set("right")
+        a._toggle()
+        self.root.after(250, self.root.quit)
+        self.root.mainloop()
+        self.assertEqual(self.click.call_count, 2)
+        self.assertEqual(self.click.call_args.args[:2], (None, "right"))
+        self.assertTrue(a.loop_spin.instate(["disabled"]))
+        self.assertTrue(a.count_spin.instate(["disabled"]))
+        a.mode_fixed_rb.invoke()
+        self.assertFalse(a.loop_spin.instate(["disabled"]))
+        self.assertFalse(a.count_spin.instate(["disabled"]))
+        self.assertEqual((a.loop_var.get(), a.count_var.get(), a.rule_vars["max_clicks"].get()), ("5", "3", "0"))
+
+    def test_time_hint_is_not_input(self):
+        a = self.gui
+        a.interval_spin.focus_force()
+        self.root.update()
+        self.assertTrue(a.time_hint.winfo_ismapped())
+        self.assertEqual(a._read_fields()["until"], "")
+        a.time_hint.event_generate("<Button-1>", x=5, y=5)
+        self.root.update()
+        self.assertFalse(a.time_hint.winfo_ismapped())
+        self.assertIs(self.root.focus_get(), a.until_entry)
+        a.until_entry.insert(0, "18:30")
+        self.assertEqual(a._read_fields()["until"], "18:30")
+        a.rule_vars["until"].set("18:30:25")
+        self.assertEqual(a._read_fields()["until"], "18:30:25")
+        a.rule_vars["until"].set("24:00:00")
+        with self.assertRaises(ValueError):
+            a._read_fields()
+        a.rule_vars["until"].set("")
+        a.interval_spin.focus_force()
+        self.root.update()
+        self.assertTrue(a.time_hint.winfo_ismapped())
+
+    def test_marker_preview_save_cancel_and_reload(self):
+        a = self.gui
+        values = dict(radius=23, marker_opacity=42, marker_color="橙色", arrows=False, coords=False)
+        previews = []
+        def change(save):
+            form = next(w for w in self.root.winfo_children() if isinstance(w, ac.MarkerForm))
+            for key, value in values.items():
+                form.variables[key].set(value)
+            def finish():
+                previews.append(a.marker_preview)
+                form.ok() if save else form.cancel()
+            self.root.after(100, finish)
+        self.root.after(60, change, False)
+        a._markers()
+        self.assertEqual(a.settings["marker_opacity"], 100)
+        self.assertIsNone(a.marker_preview)
+        self.root.after(60, change, True)
+        a._markers()
+        self.assertEqual(previews, [values, values])
+        saved = a.settings_store.load()
+        self.assertEqual({k: saved[k] for k in values}, values)
 
     def test_shortcut_label_and_clear(self):
         a = self.gui
@@ -280,7 +443,7 @@ class TestUI(unittest.TestCase):
                 states.append(not form.hold_entry.instate(["disabled"]))
                 form.ok()
             self.root.after(40, inspect)
-            result = ac.PointForm(self.root, rows, "秒", a._position).result
+            result = ac.PointForm(self.root, rows, a._position).result
             self.assertEqual(states, [enabled, True, False])
             self.assertEqual(result[0]["hold"], .5)
 
@@ -321,7 +484,7 @@ class TestUI(unittest.TestCase):
 
     def test_poll_creates_one_scheduled_backup_while_running(self):
         a = self.gui
-        a.profiles["A"]["delay"] = 10
+        a.rule_vars["delay"].set("10")
         a._toggle()
         self.assertTrue(a.runner.busy)
         a.backups.last_backup -= ac.AUTO_BACKUP_INTERVAL_SECONDS + 1
@@ -370,23 +533,21 @@ class TestUI(unittest.TestCase):
         a = self.gui
         a.mode_var.set("follow")
         a._change_mode()
-        a.units.set("毫秒")
-        a._convert()
-        a.interval_var.set("300")
-        a.marker_color, a.radius, a.arrows, a.coords = "绿色", 36, False, False
+        a.interval_var.set("0.3")
+        values = dict(marker_color="绿色", radius=36, marker_opacity=78, arrows=False, coords=False)
+        a.settings.update(values)
         a._snapshot(manual=False)
         path = a.backups.scan()[0][0]
         a.mode_var.set("fixed")
         a._change_mode()
         a.profiles.pop("B")
-        a.marker_color, a.radius, a.arrows, a.coords = "蓝色", 21, True, True
+        a.settings.update(marker_color="蓝色", radius=21, marker_opacity=100, arrows=True, coords=True)
         with patch.object(a, "_dialog", return_value=path):
             a._restore_backup()
         self.assertEqual(a.mode, "follow")
         self.assertIn("B", a.profiles)
-        self.assertEqual(a.interval_var.get(), "300")
-        self.assertEqual(a.unit, "毫秒")
-        self.assertEqual((a.marker_color, a.radius, a.arrows, a.coords), ("绿色", 36, False, False))
+        self.assertEqual(a.interval_var.get(), "0.3")
+        self.assertEqual({k: a.settings[k] for k in values}, values)
         self.assertTrue(a.shortcut.instate(["disabled"]))
         self.assertFalse(a.runner.busy)
 

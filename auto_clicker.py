@@ -16,8 +16,9 @@ import windows_input as win
 from runner import Halt, Runner, Task, Step, visible
 from backup_dialog import BackupDialog
 import target_window
-from point_editor import PointForm, LimitsForm, Form, Overlay, fmt, seconds, reorder
-from storage import point, limits, ACTIONS, COLORS, MARKER_RADII, Backups
+from point_editor import PointForm, MarkerForm, Form, Overlay, fmt, seconds, reorder
+from title_pin import TitlePin
+from storage import point, read_count, limits, ACTIONS, Backups
 from storage import AUTO_BACKUP_INTERVAL_SECONDS, AUTO_BACKUP_RETRY_SECONDS
 from storage import DEFAULT_KEYS, MAX_INTERVAL, MAX_LOOP, VERSION, Store, options, parameters
 
@@ -36,20 +37,29 @@ def click(point, button, event):
             event.wait(0.01)
             if time.monotonic() >= deadline:
                 raise Halt("修饰键未松开，已停止")
+        if point is None and not event.task.points and event.task.guard:
+            while True:
+                hit = event.wait_for_hit()
+                pyautogui.failSafeCheck()
+                if event.task.guard.click_client(hit, button):
+                    return
+                event.wait(.005)
         # Validate the previous position before moving the pointer ourselves.
         if event.check_input:
             event.check_input()
         event.check_input = None
         if point is not None:
             pyautogui.moveTo(*point)
-            if tuple(pyautogui.position()) != point:
-                raise Halt("未能定位鼠标，已停止")
+            if target_window.moved_too_far(pyautogui.position(), point):
+                raise Halt("鼠标未到达指定点位，已停止")
         event.confirm(point)
-        if point is not None and tuple(pyautogui.position()) != point:
-            raise Halt("检测到鼠标移动")
+        if point is not None and target_window.moved_too_far(pyautogui.position(), point):
+            raise Halt(f"检测到鼠标移动，偏离固定点位超过 {target_window.MOUSE_STOP_RADIUS_PX} 像素")
+        # Send the checked coordinates even when a small drift is tolerated.
+        coords = point if point is not None else ()
         fixed_xy = point if event.task.points else None
         if button == "hold":
-            pyautogui.mouseDown(button="left")
+            pyautogui.mouseDown(*coords, button="left")
             try:
                 event.check_input = target_window.InputCheck(fixed_xy, event.task.guard)
                 event.wait(event.hold)
@@ -57,7 +67,7 @@ def click(point, button, event):
                 # Release even if the cursor moves into a fail-safe corner.
                 win.user.mouse_event(4, 0, 0, 0, 0)
         else:
-            pyautogui.click(button=button)
+            pyautogui.click(*coords, button=button)
             event.check_input = target_window.InputCheck(fixed_xy, event.task.guard)
     except pyautogui.FailSafeException:
         raise Halt("触发屏幕角落保护，已停止") from None
@@ -69,9 +79,9 @@ def show_key(key):
 
 def parse_fields(interval, loops, button):
     if not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", interval.strip()):
-        raise ValueError("请填写有效的秒数")
+        raise ValueError("请用秒填写有效的运行后暂停时间")
     if not re.fullmatch(r"[0-9]{1,5}", loops.strip()):
-        raise ValueError("次数须为 0 至 99999 的整数")
+        raise ValueError("方案循环次数须为 0 至 99999 的整数")
     return parameters(float(interval), int(loops), button)
 
 
@@ -128,8 +138,18 @@ class AutoClickerApp:
         root.bind("<Map>", self._map)
         root.deiconify()
         root.update_idletasks()
+        self.pin = TitlePin(root, self.topmost, self._toggle_topmost)
         self._bind()
         self._poll()
+
+    def _toggle_topmost(self):
+        self.topmost.set(not self.topmost.get())
+        self.root.attributes("-topmost", self.topmost.get())
+        if self._save(self.settings_store, self._settings()):
+            self._status("窗口已置顶" if self.topmost.get() else "已取消窗口置顶")
+        else:
+            self.topmost.set(not self.topmost.get())
+            self.root.attributes("-topmost", self.topmost.get())
 
     def _emergency(self):
         self.panic_until = self.ignore_before = time.monotonic() + 0.35
@@ -139,7 +159,7 @@ class AutoClickerApp:
         self.runner.stop("程序异常，已停止")
         logging.error("界面异常", exc_info=(kind, error, trace))
         if not self.closing:
-            self._status("操作失败，请查看日志", "red")
+            self._status("操作失败，请查看 autoclicker.log", "red")
 
     def _load(self):
         data = {}
@@ -173,7 +193,7 @@ class AutoClickerApp:
             return True
         except (OSError, ValueError) as exc:
             logging.warning("无法保存 %s", store.path.name, exc_info=True)
-            self._status("保存失败，请检查文件和权限", "red")
+            self._status("保存失败，请检查配置文件和文件夹写入权限", "red")
             if not self.closing:
                 self._dialog(messagebox.showerror, "保存失败", f"{store.path.name}\n{exc}")
             return False
@@ -183,9 +203,7 @@ class AutoClickerApp:
         if self.root.state() == "normal":
             geo = self.root.geometry()
         return {**self.settings, **self.keys, "geo": geo, "mode": self.mode,
-                "current_profile": self.current, "topmost": self.topmost.get(), "unit": self.unit,
-                "marker_color": self.marker_color, "radius": self.radius,
-                "arrows": self.arrows, "coords": self.coords}
+                "current_profile": self.current, "topmost": self.topmost.get()}
 
     def _dialog(self, fn, *args, **kwargs):
         self.modal = True
@@ -198,12 +216,11 @@ class AutoClickerApp:
                 self._bind()
 
     def _build_ui(self):
-        self.undo, self.clip, self.targets = {}, [], {}
+        self.undo, self.targets = {}, {}
         self.overlay = Overlay()
         self.drag = None
         self.last_stats = 0
-        self.unit = self.settings["unit"]
-        self._load_markers()
+        self.marker_preview = None
         self.mode_var = tk.StringVar(value="fixed")
         self.profile_var = tk.StringVar()
         self.topmost = tk.BooleanVar(value=self.settings["topmost"])
@@ -235,8 +252,10 @@ class AutoClickerApp:
         self.mode_follow_rb.pack(side="left", padx=6)
         button(row, "恢复备份", self._restore_backup, 10, "right")
         button(row, "保存备份", self._save_backup, 10, "right")
-        ttk.Checkbutton(row, text="窗口置顶", variable=self.topmost,
-                        command=lambda: self.root.attributes("-topmost", self.topmost.get())).pack(side="right", padx=12)
+        ttk.Label(row, text="方案循环次数").pack(side="left", padx=(14, 4))
+        self.loop_spin = ttk.Spinbox(row, from_=0, to=MAX_LOOP, textvariable=self.loop_var, width=6)
+        self.loop_spin.pack(side="left")
+        ttk.Label(row, text="0 为无限", foreground="#526781").pack(side="left", padx=5)
         row = line(main, 8)
         self.profile_cb = ttk.Combobox(row, textvariable=self.profile_var, state="readonly", width=15)
         self.profile_cb.pack(side="left", fill="x", expand=True, padx=(0, 6))
@@ -244,21 +263,20 @@ class AutoClickerApp:
         self.shortcut = hotkey(row, "方案热键", self._shortcut, 14)
         self.btn_new = button(row, "新建", self._new_profile, 6)
         self.rename = button(row, "重命名", lambda: self._profile("rename"), 7)
-        self.duplicate = button(row, "复制", lambda: self._profile("copy"), 6)
         self.btn_del = button(row, "删除", self._del_profile, 6)
         self.points_frame = ttk.LabelFrame(main, padding=8)
         self.points_frame.pack(fill="both", expand=True, pady=(0, 8))
-        self.follow_label = ttk.Label(self.points_frame, text="每次点击鼠标当前位置，每次算一轮。", anchor="center")
+        self.follow_label = ttk.Label(self.points_frame, text="每轮点击鼠标当前位置一次。绑定窗口后，仅在其内容区域内点击。", anchor="center")
         self.fixed_container = ttk.Frame(self.points_frame)
         self.fixed_container.pack(fill="both", expand=True)
         table = ttk.Frame(self.fixed_container)
         table.pack(fill="both", expand=True, pady=(0, 6))
-        columns = ["序号", "X", "Y", "动作", "次数", "间隔"]
+        columns = ["序号", "X", "Y", "左键/右键", "点击次数", "运行后暂停时间"]
         style = ttk.Style(self.root)
         style.configure("Points.Treeview", rowheight=max(26, int(self.root.winfo_fpixels("0.22i"))))
         self.tree = ttk.Treeview(table, columns=columns, show="headings", height=5,
                                  selectmode="extended", style="Points.Treeview")
-        for col, width in zip(columns, [58, 105, 105, 180, 80, 142]):
+        for col, width in zip(columns, [58, 91, 91, 166, 108, 170]):
             self.tree.heading(col, text=col)
             self.tree.column(col, width=width, anchor="center", minwidth=40)
         self.tree.tag_configure("alt", background="#edf4fe")
@@ -270,43 +288,54 @@ class AutoClickerApp:
         self.tree.bind("<ButtonPress-1>", self._drag_start)
         self.tree.bind("<ButtonRelease-1>", self._drop)
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._draw() if self.overlay.windows else None)
-        for key, cmd in [("<Delete>", "delete"), ("<Control-c>", "copy"), ("<Control-v>", "paste"),
-                         ("<Control-z>", "undo"), ("<Control-a>", "all")]:
+        for key, cmd in [("<Delete>", "delete"), ("<Control-z>", "undo"), ("<Control-a>", "all")]:
             self.tree.bind(key, lambda e, name=cmd: self._edit(name))
-        row = line(self.fixed_container)
-        for title, op in [("编辑", "edit"), ("上移", "up"), ("下移", "down"), ("复制", "copy"),
-                          ("粘贴", "paste"), ("删除", "delete"), ("清空", "clear"), ("撤销", "undo")]:
-            button(row, title, lambda name=op: self._edit(name), 7)
         row = line(self.fixed_container, 0)
+        for title, op in [("编辑", "edit"), ("上移", "up"), ("下移", "down"),
+                          ("删除", "delete"), ("清空", "clear"), ("撤销", "undo")]:
+            button(row, title, lambda name=op: self._edit(name), 6)
         self.preview_btn = button(row, "显示点位", self._preview, 10)
         button(row, "标记设置", self._markers, 10)
-        button(row, "定位", self._locate)
-        button(row, "执行选中一步", lambda: self._toggle("single"), 13)
-        button(row, "测试一轮", lambda: self._toggle("round"), 10)
-        ttk.Label(row, text="Ctrl / Shift 多选", foreground="#526781").pack(side="right", padx=4)
 
-        cfg = ttk.LabelFrame(main, text="运行设置", padding=9)
+        cfg = ttk.LabelFrame(main, text="点位参数设置", padding=(9, 4))
         cfg.pack(fill="x")
-        row = line(cfg)
-        ttk.Label(row, text="间隔").pack(side="left")
-        self.interval_spin = ttk.Spinbox(row, textvariable=self.interval_var, width=9)
-        self.interval_spin.pack(side="left", padx=5)
-        self.units = ttk.Combobox(row, state="readonly", values=["秒", "毫秒"], width=5)
-        self.units.set(self.unit)
-        self.units.bind("<<ComboboxSelected>>", self._convert)
-        self.units.pack(side="left")
-        ttk.Label(row, text="循环（0 无限）").pack(side="left", padx=(15, 2))
-        self.loop_spin = ttk.Spinbox(row, from_=0, to=MAX_LOOP, textvariable=self.loop_var, width=7)
-        self.loop_spin.pack(side="left")
-        for label, key in [("左键", "left"), ("右键", "right")]:
-            ttk.Radiobutton(row, variable=self.click_type_var, value=key, text=label).pack(side="left", padx=9)
-        row = line(cfg)
-        button(row, "倒计时与停止条件", self._limits, 18)
-        self.rule_text = ttk.Label(row, wraplength=560)
-        self.rule_text.pack(side="left", padx=10)
         row = line(cfg, 0)
+        ttk.Label(row, text="运行后暂停时间（秒）").pack(side="left")
+        self.interval_spin = ttk.Spinbox(row, textvariable=self.interval_var, width=8,
+                                         from_=.05, to=MAX_INTERVAL, increment=.05)
+        self.interval_spin.pack(side="left", padx=5)
+        ttk.Label(row, text="点击次数").pack(side="left", padx=(8, 4))
+        self.count_var = tk.StringVar()
+        self.count_spin = ttk.Spinbox(row, from_=1, to=MAX_LOOP, textvariable=self.count_var, width=6)
+        self.count_spin.pack(side="left")
+        for label, key in [("左键", "left"), ("右键", "right")]:
+            ttk.Radiobutton(row, variable=self.click_type_var, value=key, text=label).pack(side="left", padx=6)
+        self.apply_btn = button(row, "应用到选中点位", self._apply_selected, 13, "right")
+
+        self.rule_vars = {key: tk.StringVar() for key in ("delay", "duration", "max_clicks", "until")}
+        groups = line(main, 4)
+        start = ttk.LabelFrame(groups, text="启动倒计时", padding=(8, 4))
+        start.pack(side="left", padx=(0, 6))
+        stop = ttk.LabelFrame(groups, text="停止条件", padding=(8, 4))
+        stop.pack(side="left", fill="x", expand=True)
+        ttk.Entry(start, textvariable=self.rule_vars["delay"], width=7).pack(side="left", padx=3)
+        ttk.Label(start, text="秒").pack(side="left")
+        for label, key, width in (("运行时间（秒）", "duration", 7), ("点击次数", "max_clicks", 9),
+                                  ("今日停止时间", "until", 9)):
+            ttk.Label(stop, text=label).pack(side="left", padx=(4, 2))
+            entry = ttk.Entry(stop, textvariable=self.rule_vars[key], width=width)
+            entry.pack(side="left", padx=3)
+            if key == "until":
+                self.until_entry = entry
+                self.time_hint = tk.Label(entry, text="HH:MM:SS", fg="#9ca3af", bg="white",
+                                          borderwidth=0, padx=0, pady=0, cursor="xterm")
+                self.time_hint.bind("<Button-1>", lambda event: self._focus_time())
+                entry.bind("<FocusIn>", self._time_hint)
+                entry.bind("<FocusOut>", self._time_hint)
+                self.rule_vars[key].trace_add("write", self._time_hint)
+        row = line(main, 0)
         button(row, "绑定窗口", self._choose_window, 10)
-        button(row, "解除绑定", self._unbind_window, 10)
+        self.unbind_btn = button(row, "解除绑定", self._unbind_window, 10)
         self.window_text = ttk.Label(row, width=38)
         self.window_text.pack(side="left", padx=10)
         self.stats = ttk.Label(main, foreground="#164988", padding=(3, 8), anchor="w")
@@ -323,8 +352,19 @@ class AutoClickerApp:
         for action, label in zip(DEFAULT_KEYS, ("采集", "启停", "紧急停止")):
             width = 14 if action == "panic_hotkey" else 8
             self.key_buttons[action] = hotkey(row, label, lambda k=action: self._change_key(k), width)
-        ttk.Label(main, text="点击键名改键   ·   最小化自动停止   ·   方案热键仅切换，不启动",
+        ttk.Label(main, text="每次操作后等待，再执行下一次。停止条件按累计点击计算，填 0 不限次数。",
                   foreground="#526781").pack(anchor="w", pady=(6, 0))
+
+    def _focus_time(self):
+        if not self.until_entry.instate(["disabled"]):
+            self.until_entry.focus_set()
+
+    def _time_hint(self, *_):
+        # Keep the format hint out of the input value and all saved settings.
+        if self.rule_vars["until"].get() or self.until_entry.focus_get() is self.until_entry:
+            self.time_hint.place_forget()
+        else:
+            self.time_hint.place(x=4, rely=.5, anchor="w")
 
     def _snapshot(self, *, manual):
         # Include valid in-progress edits without writing either live file.
@@ -383,11 +423,9 @@ class AutoClickerApp:
         if self.current not in self.profiles:
             self.current = next(iter(self.profiles), "")
         self.mode = self.settings["mode"]
-        self.unit = self.settings["unit"]
-        self.units.set(self.unit)
-        self._load_markers()
         self.topmost.set(self.settings["topmost"])
         self.root.attributes("-topmost", self.topmost.get())
+        self.pin.paint()
         self.root.geometry(window_geometry(self.settings["geo"], win.monitors(), self.root.minsize()))
         self._refresh()
         if self._bind():
@@ -397,10 +435,12 @@ class AutoClickerApp:
         return self.settings["follow"] if self.mode == "follow" else self.profiles.get(self.current)
 
     def _fields(self, data):
-        self._unit_bounds()
-        self.interval_var.set(fmt(data["interval"], self.unit))
+        self.interval_var.set(fmt(data["interval"]))
         self.loop_var.set(str(data["loop_count"]))
+        self.count_var.set(str(data.get("point_count", 1)))
         self.click_type_var.set(data["button"])
+        for key, value in self.rule_vars.items():
+            value.set(str(data.get(key, "" if key == "until" else 0)))
 
     def _commit(self):
         target = self._target()
@@ -414,7 +454,7 @@ class AutoClickerApp:
             return False
         if all(target[key] == value for key, value in values.items()):
             return True
-        old = options(target)
+        old = {key: target[key] for key in values}
         target.update(values)
         if self.mode == "fixed":
             ok = self._save(self.profile_store, self.profiles)
@@ -430,6 +470,9 @@ class AutoClickerApp:
         self.mode_var.set(self.mode)
         self.profile_cb.configure(values=list(self.profiles), state="readonly" if fixed else "disabled")
         self.profile_var.set(self.current if fixed else "")
+        self.loop_spin.configure(state="normal" if fixed else "disabled")
+        self.count_spin.configure(state="normal" if fixed and self.current else "disabled")
+        self.apply_btn.configure(state="normal" if fixed and self.current else "disabled")
         self.btn_new.configure(state="normal" if fixed else "disabled")
         self.btn_del.configure(state="normal" if fixed and self.current else "disabled")
         if fixed:
@@ -440,7 +483,7 @@ class AutoClickerApp:
             self.follow_label.pack(fill="both", expand=True)
         self._fields(self._target() or options({}))
         self._points()
-        for button in (self.rename, self.shortcut, self.duplicate):
+        for button in (self.rename, self.shortcut):
             button.config(state="normal" if fixed and self.current else "disabled")
         self._summary()
         self._labels()
@@ -450,7 +493,7 @@ class AutoClickerApp:
             btn.config(text=show_key(self.keys[key]))
         capture = show_key(self.keys["f2_hotkey"])
         toggle = show_key(self.keys["f4_hotkey"])
-        title = f"点击点位  (按 {capture} 捕获鼠标当前位置)" if self.mode == "fixed" else "跟随鼠标"
+        title = f"点位列表（按 {capture} 采集鼠标位置，Ctrl / Shift 多选）" if self.mode == "fixed" else "跟随鼠标"
         self.points_frame.config(text=title)
         self.key_buttons["f2_hotkey"].config(state="normal" if self.mode == "fixed" and not self.runner.busy else "disabled")
         running = self.runner.busy
@@ -465,8 +508,8 @@ class AutoClickerApp:
             p = point(raw)
             label = ACTIONS[p["button"]]
             if p["button"] == "hold":
-                label += f' {p["hold"]:g}s'
-            delay = "跟随方案" if p["interval"] is None else fmt(p["interval"], self.unit) + self.unit
+                label += f' {p["hold"]:g} 秒'
+            delay = fmt(p["interval"]) + " 秒"
             self.tree.insert("", "end", iid=str(i), values=(i+1, p["x"], p["y"], label, p["count"], delay),
                              tags=("alt",) if i % 2 else ())
         if selected:
@@ -497,23 +540,20 @@ class AutoClickerApp:
         if self.runner.busy or self.mode != "fixed" or not self._commit():
             return
         old = self.current
-        title = {"new": "新建方案", "rename": "重命名", "copy": "复制方案"}[action]
-        initial = {"new": "", "rename": old, "copy": old + " 副本"}[action]
+        title = {"new": "新建方案", "rename": "重命名"}[action]
+        initial = {"new": "", "rename": old}[action]
         name = self._dialog(simpledialog.askstring, title, "请输入方案名称", initialvalue=initial)
         if name is None:
             return
         name = name.strip()
         if not name or name in self.profiles:
-            self._status("名称为空或已存在", "red")
+            self._status("请填写方案名称，并避免与已有方案重名", "red")
             return
         values = self.profiles.copy()
         if action == "rename":
             values = {name if k == old else k: v for k, v in values.items()}
-        elif action == "copy":
-            values[name] = deepcopy(values[old])
-            values[name].pop("hotkey", None)
         else:
-            values[name] = dict(points=[], **options({}), **limits({}))
+            values[name] = dict(points=[], point_count=1, **options({}), **limits({}))
         if self._save(self.profile_store, values):
             if action == "rename":
                 self.undo[name] = self.undo.pop(old, [])
@@ -526,7 +566,7 @@ class AutoClickerApp:
     def _del_profile(self):
         if self.runner.busy or not self.current:
             return
-        if self._dialog(messagebox.askyesno, "确认删除", f"删除方案「{self.current}」？"):
+        if self._dialog(messagebox.askyesno, "确认删除", f"确定删除方案「{self.current}」及其全部点位吗？"):
             values = self.profiles.copy()
             del values[self.current]
             if self._save(self.profile_store, values):
@@ -552,9 +592,7 @@ class AutoClickerApp:
         xy = tuple(xy or pyautogui.position())
         guard = self._guard()
         if guard:
-            guard.check_focus()
-            guard.resolve(None)
-            guard.confirm(xy)
+            guard.check_point(xy)
             return guard.translate(xy, to_base=True)
         return xy
 
@@ -571,9 +609,28 @@ class AutoClickerApp:
         except Halt as exc:
             self._status(str(exc), "red")
             return
-        rows = self._target()["points"] + [point([x, y])]
+        if not self._commit():
+            return
+        data = self._target()
+        rows = data["points"] + [point(dict(x=x, y=y, count=data["point_count"]), data)]
         if self._replace(rows, [len(rows)-1]):
-            self._status(f"已捕获 ({x}, {y})")
+            self._status(f"已采集点位（{x}, {y}），点击次数 {data['point_count']}")
+
+    def _apply_selected(self):
+        if self.runner.busy or self.mode != "fixed" or not self.current:
+            return
+        selected = self._selected()
+        if not selected:
+            self._status("请先选择要修改的点位")
+            return
+        if not self._commit():
+            return
+        data = self._target()
+        rows = list(data["points"])
+        for i in selected:
+            rows[i] = dict(rows[i], interval=data["interval"], button=data["button"], count=data["point_count"])
+        if self._replace(rows, selected):
+            self._status(f"已更新 {len(selected)} 个点位的运行后暂停时间、按键和点击次数")
 
     def _replace(self, rows, selected=(), undo=False):
         data = self._target()
@@ -627,20 +684,11 @@ class AutoClickerApp:
                 self._replace(stack[-1], undo=True)
             else:
                 self._status("暂无可撤销操作")
-        elif action == "paste":
-            if self.clip:
-                i = sel[-1]+1 if sel else len(rows)
-                self._replace(rows[:i]+deepcopy(self.clip)+rows[i:], list(range(i, i+len(self.clip))))
-            else:
-                self._status("请先复制点位")
         elif action == "clear":
-            if rows and self._dialog(messagebox.askyesno, "清空点位", "清空当前方案的所有点位？"):
+            if rows and self._dialog(messagebox.askyesno, "清空点位", "确定清空当前方案的全部点位吗？"):
                 self._replace([])
         elif not sel:
             self._status("请先选择点位")
-        elif action == "copy":
-            self.clip = deepcopy([rows[i] for i in sel])
-            self._status(f"已复制 {len(sel)} 个点位")
         elif action == "delete":
             self._replace([v for i, v in enumerate(rows) if i not in sel])
         elif action in ("up", "down"):
@@ -651,33 +699,12 @@ class AutoClickerApp:
                 self._replace(rows, [i+direction for i in sel])
         else:
             changes = self._dialog(lambda parent: PointForm(parent, [rows[i] for i in sel],
-                                                           self.unit, self._position).result)
+                                                           self._position).result)
             if changes:
                 for i, value in zip(sel, changes):
                     rows[i] = value
                 self._replace(rows, sel)
         return "break"
-
-    def _move_mouse(self, xy):
-        pos = self._absolute(xy)
-        if not visible(pos, win.monitors()):
-            raise Halt("坐标超出屏幕")
-        try:
-            pyautogui.moveTo(*pos)
-        except pyautogui.FailSafeException:
-            raise Halt("已触发角落保护") from None
-
-    def _locate(self):
-        sel = self._selected()
-        if len(sel) != 1:
-            self._status("请选择一个点位")
-            return
-        p = self._target()["points"][sel[0]]
-        try:
-            self._move_mouse((p["x"], p["y"]))
-            self._status("已定位，未点击")
-        except Halt as exc:
-            self._status(str(exc), "red")
 
     def _hide(self):
         self.overlay.hide()
@@ -691,8 +718,7 @@ class AutoClickerApp:
                 self._hide()
                 self._status("暂无点位")
                 return
-            self.overlay.show(self.root, coords, self._selected(), COLORS[self.marker_color],
-                              self.radius, self.arrows, self.coords)
+            self.overlay.show(self.root, coords, self._selected(), self.marker_preview or self.settings)
             guard = self._guard()
             self.preview_origin = guard.position() if guard else None
             self.preview_btn.config(text="隐藏点位")
@@ -705,24 +731,22 @@ class AutoClickerApp:
             self._hide()
         else:
             self._draw()
+            if self.overlay.windows and not self.settings["marker_opacity"]:
+                self._status("透明度为 0%，请在标记设置中调高透明度")
 
-    def _load_markers(self):
-        self.marker_color, self.radius = self.settings["marker_color"], self.settings["radius"]
-        self.arrows, self.coords = self.settings["arrows"], self.settings["coords"]
+    def _preview_markers(self, values):
+        self.marker_preview = values
+        if self.overlay.windows:
+            self._draw()
 
     def _markers(self):
-        class Markers(Form):
-            def fields(d):
-                d.color = d.field("标记颜色", self.marker_color, COLORS)
-                d.radius = d.field("半径（像素）", self.radius, tuple(map(str, MARKER_RADII)))
-                d.arrows = d.field("顺序箭头", "显示" if self.arrows else "隐藏", ("显示", "隐藏"))
-                d.coords = d.field("屏幕坐标", "显示" if self.coords else "隐藏", ("显示", "隐藏"))
-
-            def values(d):
-                return d.color.get(), int(d.radius.get()), d.arrows.get() == "显示", d.coords.get() == "显示"
-        result = self._dialog(lambda parent: Markers(parent, "点位标记").result)
-        if result:
-            self.marker_color, self.radius, self.arrows, self.coords = result
+        try:
+            result = self._dialog(lambda parent: MarkerForm(parent, self.settings, self._preview_markers).result)
+            if result and self._save(self.settings_store, {**self._settings(), **result}):
+                self.settings.update(result)
+                self._status("标记设置已保存" if result["marker_opacity"] else "透明度为 0%，点位标记已隐藏")
+        finally:
+            self.marker_preview = None
             if self.overlay.windows:
                 self._draw()
 
@@ -731,35 +755,25 @@ class AutoClickerApp:
             return self._save(self.profile_store, self.profiles)
         return self._save(self.settings_store, self._settings())
 
-    def _limits(self):
-        if self.runner.busy or not self._commit():
-            return
-        data = self._target()
-        if data is None:
-            self._status("请先创建方案")
-            return
-        result = self._dialog(lambda parent: LimitsForm(parent, data).result)
-        if result:
-            old = limits(data)
-            data.update(result)
-            if not self._save_target():
-                data.update(old)
-            self._summary()
-
     def _summary(self):
         data = self._target() or {}
         rules = limits(data)
-        parts = []
-        for key, label in [("delay", "倒计时 {} 秒"), ("duration", "运行 {} 秒"),
-                           ("max_clicks", "上限 {} 次"), ("until", "今日 {} 停止")]:
-            if rules[key]:
-                parts.append(label.format(rules[key]))
-        self.rule_text.config(text="  ·  ".join(parts) or "立即启动，按循环次数或手动停止")
         guard = self.targets.get(self.current if self.mode == "fixed" else None)
-        text = "未绑定，使用屏幕坐标" if rules["origin"] is None else "请重新选择窗口或解除绑定"
+        if rules["origin"] is not None:
+            text = "请重新选择窗口或解除绑定"
+        elif self.mode == "follow":
+            text = "未绑定，点击鼠标当前位置"
+        else:
+            text = "未绑定，使用屏幕坐标"
+        self.unbind_btn.config(state="normal" if rules["origin"] is not None else "disabled")
         self.window_text.config(text=guard.title[:32] if guard else text)
         key = data.get("hotkey")
-        self.shortcut.config(text=show_key(key) if key else "点击添加热键")
+        label = show_key(key) if key else "点击添加热键"
+        if self.mode == "follow":
+            label = "仅固定点位可设"
+        elif not self.current:
+            label = "未选择方案"
+        self.shortcut.config(text=label)
 
     def _choose_window(self):
         if self._target() is None:
@@ -771,12 +785,15 @@ class AutoClickerApp:
             self._status("没有可绑定的窗口")
             return
 
+        follow = self.mode == "follow"
+
         class Select(Form):
             def fields(d):
-                d.title_ = d.field("选择可见窗口", "", choices)
+                d.title_ = d.field("目标窗口", "", choices)
                 d.panel.winfo_children()[0].winfo_children()[1].config(width=48)
-                ttk.Label(d.panel, text="请先对齐点位与目标窗口。绑定后仅在目标位于前台时点击。\n"
-                          "窗口移动时点位跟随。重启后需重新指定目标，避免误绑。").pack(pady=8)
+                hint = ("仅点击目标窗口的内容区域。短暂轻微越界时不点击，\n明显或持续越界时停止。" if follow else
+                        "请先将点位对准目标窗口，点位会随窗口移动。")
+                ttk.Label(d.panel, text=hint + "\n目标窗口需保持在前台。重启后请重新绑定窗口。").pack(pady=8)
 
             def values(d):
                 if d.title_.get() not in choices:
@@ -805,7 +822,10 @@ class AutoClickerApp:
         data = self._target()
         if not data or data.get("origin") is None:
             return
-        if not self._dialog(messagebox.askyesno, "解除绑定", "恢复使用表格原始坐标，停止检查前台窗口？"):
+        prompt = "确定解除窗口绑定吗？"
+        if self.mode == "fixed":
+            prompt += "固定点位将使用表格中的屏幕坐标。"
+        if not self._dialog(messagebox.askyesno, "解除绑定", prompt):
             return
         old = data.pop("origin")
         if self._save_target():
@@ -823,7 +843,7 @@ class AutoClickerApp:
         return {**keys, **self._scheme_keys(self.profiles)}
 
     def _shortcut(self):
-        if not self.current or self.runner.busy:
+        if self.mode != "fixed" or not self.current or self.runner.busy:
             return
         data = self._target()
         name = self._dialog(self._record, "switch:"+self.current)
@@ -835,7 +855,7 @@ class AutoClickerApp:
             data["hotkey"] = old
             self._bind()
         else:
-            self._status("方案热键已更新，仅切换")
+            self._status("方案热键已更新，按下时只切换方案")
         self._summary()
 
     def _switch(self, name):
@@ -846,26 +866,19 @@ class AutoClickerApp:
             if self.ready:
                 self._status(f"已切换至 {name}，未启动")
 
-    def _convert(self, event=None):
-        unit = self.units.get()
-        try:
-            value = seconds(self.interval_var.get(), self.unit)
-            parameters(value, 0, "left")
-            self.unit = unit
-            self.interval_var.set(fmt(value, unit))
-            self._unit_bounds()
-            self._points(self._selected())
-        except ValueError as exc:
-            self.units.set(self.unit)
-            self._status(str(exc), "red")
-
-    def _unit_bounds(self):
-        scale = 1000 if self.unit == "毫秒" else 1
-        self.interval_spin.config(from_=.05*scale, to=MAX_INTERVAL*scale, increment=.05*scale)
-
     def _read_fields(self):
-        value = seconds(self.interval_var.get(), self.unit)
-        return parse_fields(fmt(value, "秒"), self.loop_var.get(), self.click_type_var.get())
+        loops = self.loop_var.get() if self.mode == "fixed" else "0"
+        values = parse_fields(fmt(seconds(self.interval_var.get())), loops, self.click_type_var.get())
+        if self.mode == "fixed":
+            values["point_count"] = read_count(self.count_var.get())
+        raw = {k: v.get().strip() for k, v in self.rule_vars.items()}
+        try:
+            rules = dict(delay=float(raw["delay"]), duration=float(raw["duration"]),
+                         max_clicks=int(raw["max_clicks"]), until=raw["until"])
+        except ValueError:
+            raise ValueError("启动倒计时和运行时间请填秒数，停止条件的点击次数请填整数") from None
+        limits(rules)
+        return {**values, **rules}
 
     def _statistics(self):
         r = self.runner
@@ -876,7 +889,7 @@ class AutoClickerApp:
         name = getattr(self, "run_name", "尚未运行")
         remaining = ""
         if r.task and r.task.duration and r.busy:
-            remaining = f"   剩余 {max(0,r.task.duration-r.elapsed):.1f}s"
+            remaining = f"   剩余 {max(0,r.task.duration-r.elapsed):.1f} 秒"
         fractions = []
         if r.task:
             for value, cap in ((r.elapsed, r.task.duration), (r.cycles, r.task.loop_count),
@@ -884,7 +897,8 @@ class AutoClickerApp:
                 if cap:
                     fractions.append(value / cap)
         self.progress.config(value=min(100, 100 * max(fractions, default=0)))
-        self.stats.config(text=f"{name[:12]}    点位 {r.index}/{total}    完成 {r.cycles} 轮    "
+        point_info = f"点位 {r.index}/{total}    " if r.task and r.task.points else ""
+        self.stats.config(text=f"{name[:12]}    {point_info}完成 {r.cycles} 轮    "
                           f"点击 {r.count} 次    {elapsed}    {speed:.1f} 次/秒{remaining}")
         if r.busy:
             message = f"启动倒计时 {r.remaining:.1f} 秒" if r.remaining else "运行中"
@@ -894,7 +908,7 @@ class AutoClickerApp:
     def _editing(self, enabled):
         def children(frame):
             for child in frame.winfo_children():
-                if isinstance(child, (ttk.Button, ttk.Radiobutton, ttk.Spinbox, ttk.Combobox)):
+                if isinstance(child, (ttk.Button, ttk.Radiobutton, ttk.Spinbox, ttk.Entry, ttk.Combobox)):
                     child.state(["!disabled" if enabled else "disabled"])
                 children(child)
         children(self.root)
@@ -931,13 +945,13 @@ class AutoClickerApp:
 
     def _record(self, action, parent):
         dialog = tk.Toplevel(parent)
-        dialog.title("设置快捷键")
+        dialog.title("设置热键")
         dialog.transient(parent)
         dialog.resizable(False, False)
         dialog.attributes("-topmost", True)
         value = tk.StringVar(dialog, "请按功能键或组合键")
         result = []
-        ttk.Label(dialog, textvariable=value, width=36, anchor="center").pack(padx=18, pady=18)
+        ttk.Label(dialog, textvariable=value, width=36, wraplength=370, anchor="center", justify="center").pack(padx=18, pady=18)
         row = ttk.Frame(dialog)
         row.pack(pady=(0, 14))
         choice = [None]
@@ -991,13 +1005,13 @@ class AutoClickerApp:
             self.keys = old
             self._bind()
         else:
-            self._status("快捷键已更新")
+            self._status("热键已更新")
 
     def _unmap(self, event):
         if event.widget is self.root and not self.closing:
             self._hide()
             self.minimized = True
-            self.runner.stop("最小化已停止")
+            self.runner.stop("窗口已最小化，连点已停止")
             self._bind()
 
     def _map(self, event):
@@ -1005,7 +1019,7 @@ class AutoClickerApp:
             self.minimized = False
             self._bind()
 
-    def _toggle(self, test=None):
+    def _toggle(self):
         if self.runner.busy:
             self.runner.stop()
             self._labels()
@@ -1023,14 +1037,8 @@ class AutoClickerApp:
         try:
             guard = self._guard()
             rows = [point(p) for p in target["points"]] if self.mode == "fixed" else []
-            if test == "single":
-                sel = self._selected()
-                if len(sel) != 1:
-                    self._status("请只选中一个点位")
-                    return
-                rows = [rows[sel[0]]]
-            steps = tuple(Step((p["x"], p["y"]), p["interval"] or target["interval"],
-                               p["button"] or target["button"], p["count"], p["hold"]) for p in rows)
+            steps = tuple(Step((p["x"], p["y"]), p["interval"],
+                               p["button"], p["count"], p["hold"]) for p in rows)
             for i, step in enumerate(steps, 1):
                 if not visible(self._absolute(step.xy), layout):
                     raise Halt(f"第 {i} 个点位已超出屏幕，未启动")
@@ -1069,8 +1077,6 @@ class AutoClickerApp:
                 or time.monotonic() < self.panic_until):
             return
         config = options(target)
-        if test:
-            config["loop_count"] = 1
         self.run_name = self.current if self.mode == "fixed" else "跟随鼠标"
         if self.runner.start(Task(steps, layout=layout, guard=guard, **config, **rules)):
             self._editing(False)
@@ -1156,7 +1162,7 @@ class AutoClickerApp:
 def main():
     handle = win.instance()
     if not handle:
-        win.user.MessageBoxW(None, "已有连点器在运行，请还原原窗口。", "连点器", 0x40)
+        win.user.MessageBoxW(None, "连点器已在运行，请从任务栏打开。", "连点器", 0x40)
         return
     app = None
     try:

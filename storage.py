@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-VERSION = "1.2.2"
+VERSION = "1.2.6"
 SCHEMA = 3
 MAX_INTERVAL = 9999
 MAX_LOOP = 99999
@@ -17,17 +17,19 @@ AUTO_BACKUP_RETRY_SECONDS = 60
 AUTO_BACKUP_COUNT = 5
 AUTO_BACKUP_DAYS = 7
 COLORS = {"蓝色": "#1763cf", "橙色": "#d74308", "绿色": "#037758"}
-MARKER_RADII = (15, 21, 28, 36)
+MIN_RADIUS, MAX_RADIUS = 15, 36
+MARKER_DEFAULTS = {"marker_color": "蓝色", "radius": 21, "marker_opacity": 100,
+                   "arrows": True, "coords": True}
 DEFAULT_KEYS = {"f2_hotkey": "f2", "f4_hotkey": "f4", "panic_hotkey": "ctrl+alt+esc"}
 
 
 def parameters(interval, loops, button):
     if isinstance(interval, bool) or not isinstance(interval, (int, float)):
-        raise ValueError("点击间隔必须是数字")
+        raise ValueError("运行后暂停时间须为数字，单位为秒")
     if not 0.05 <= interval <= MAX_INTERVAL or not math.isfinite(interval):
-        raise ValueError("间隔应在 0.05 至 9999 秒之间")
+        raise ValueError("运行后暂停时间应在 0.05 至 9999 秒之间")
     if type(loops) is not int or not 0 <= loops <= MAX_LOOP:
-        raise ValueError("循环次数必须是 0 至 99999 的整数")
+        raise ValueError("方案循环次数须为 0 至 99999 的整数")
     if button not in ("left", "right"):
         raise ValueError("鼠标按键无效")
     return dict(interval=interval, loop_count=loops, button=button)
@@ -40,23 +42,38 @@ def options(data):
                       data.get("button", "left"))
 
 
-ACTIONS = {"": "跟随方案", "left": "左键", "right": "右键", "middle": "中键",
+ACTIONS = {"left": "左键", "right": "右键", "middle": "中键",
            "double": "左键双击", "hold": "左键长按"}
 
 
-def point(value):
+def point_count(value):
+    if type(value) is not int or not 1 <= value <= MAX_LOOP:
+        raise ValueError("点位参数中的点击次数须为 1 至 99999 的整数")
+    return value
+
+
+def read_count(text):
+    if not re.fullmatch(r"[0-9]{1,5}", text.strip()):
+        raise ValueError("点位参数中的点击次数须为 1 至 99999 的整数")
+    return point_count(int(text))
+
+
+def point(value, defaults=None):
     if isinstance(value, (tuple, list)) and len(value) == 2:
         value = dict(x=value[0], y=value[1])
     if not isinstance(value, dict) or not all(type(value.get(k)) is int and
             -(2**31) <= value[k] < 2**31 for k in ("x", "y")):
         raise ValueError("点位坐标应为整数")
     p = dict({"interval": None, "button": "", "count": 1, "hold": .5}, **value)
+    # Resolve legacy placeholders once, including when restoring old backups.
+    if p["button"] == "":
+        p["button"] = defaults["button"] if defaults else "left"
+    if p["interval"] is None:
+        p["interval"] = defaults["interval"] if defaults else .5
     if not isinstance(p["button"], str) or p["button"] not in ACTIONS:
-        raise ValueError("无效的点位动作")
-    if type(p["count"]) is not int or not 1 <= p["count"] <= MAX_LOOP:
-        raise ValueError("点位次数范围为 1 至 99999")
-    if p["interval"] is not None:
-        parameters(p["interval"], 0, "left")
+        raise ValueError("无效的点位按键")
+    point_count(p["count"])
+    parameters(p["interval"], 0, "left")
     parameters(p["hold"], 0, "left")
     return p
 
@@ -67,23 +84,23 @@ def limits(data):
     origin = data.get("origin")
     if origin is not None and (not isinstance(origin, list) or len(origin) != 2 or
                                not all(type(n) is int for n in origin)):
-        raise ValueError("绑定原点无效")
+        raise ValueError("绑定窗口的初始位置无效")
     values = {"delay": 0, "duration": 0, "max_clicks": 0, "until": "", "origin": None, **data}
     for key in ("delay", "duration"):
         n = values[key]
         if type(n) not in (int, float) or not 0 <= n <= 86400:
-            raise ValueError("倒计时和时长范围为 0 至 86400 秒")
+            raise ValueError("启动倒计时和运行时间须在 0 至 86400 秒之间")
     if type(values["max_clicks"]) is not int or not 0 <= values["max_clicks"] <= 999999999:
-        raise ValueError("点击上限应为 0 至 999999999 的整数")
+        raise ValueError("停止条件中的点击次数须为 0 至 999999999 的整数")
     clock = values["until"]
     if not isinstance(clock, str) or (clock and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?", clock)):
-        raise ValueError("请按 24 小时制填写 HH:MM 或 HH:MM:SS")
+        raise ValueError("今日停止时间请按 24 小时制填写 HH:MM 或 HH:MM:SS")
     return {k: values[k] for k in ("delay", "duration", "max_clicks", "until", "origin")}
 
 
 def decode(kind, data):
     if not isinstance(data, dict):
-        raise ValueError("配置应为对象")
+        raise ValueError("配置文件格式错误")
     # A legacy profile may itself be named "version".
     if "version" in data and not isinstance(data["version"], dict):
         if data["version"] not in (2, SCHEMA) or kind not in data or not isinstance(data[kind], dict):
@@ -91,26 +108,25 @@ def decode(kind, data):
         data = data[kind]
     if kind == "settings":
         if data.get("mode", "fixed") not in ("fixed", "follow"):
-            raise ValueError("未知模式")
+            raise ValueError("点击模式无效")
         for key in (*DEFAULT_KEYS, "geo", "current_profile"):
             if not isinstance(data.get(key, ""), str):
                 raise ValueError("设置字段格式错误")
         if type(data.get("topmost", True)) is not bool:
             raise ValueError("置顶设置格式错误")
         follow = data.get("follow", {})
-        if data.get("unit", "秒") not in ("秒", "毫秒"):
-            raise ValueError("时间单位无效")
-        color = data.get("marker_color", "蓝色")
-        radius = data.get("radius", 21)
-        arrows, coords = data.get("arrows", True), data.get("coords", True)
-        if (not isinstance(color, str) or color not in COLORS or type(radius) is not int
-                or radius not in MARKER_RADII or type(arrows) is not bool or type(coords) is not bool):
+        # Older versions stored intervals in seconds even when displaying milliseconds.
+        markers = {k: data.get(k, v) for k, v in MARKER_DEFAULTS.items()}
+        color, radius, opacity = markers["marker_color"], markers["radius"], markers["marker_opacity"]
+        if (not isinstance(color, str) or color not in COLORS
+                or type(radius) is not int or not MIN_RADIUS <= radius <= MAX_RADIUS
+                or type(opacity) is not int or not 0 <= opacity <= 100
+                or type(markers["arrows"]) is not bool or type(markers["coords"]) is not bool):
             raise ValueError("点位标记设置无效")
         return {**{k: data.get(k, v) for k, v in DEFAULT_KEYS.items()},
                 "geo": data.get("geo", ""), "current_profile": data.get("current_profile", ""),
-                "unit": data.get("unit", "秒"), "mode": data.get("mode", "fixed"),
-                "topmost": data.get("topmost", True), "marker_color": color, "radius": radius,
-                "arrows": arrows, "coords": coords, "follow": {**options(follow), **limits(follow)}}
+                "mode": data.get("mode", "fixed"), "topmost": data.get("topmost", True), **markers,
+                "follow": {**options(follow), **limits(follow), "loop_count": 0}}
     result = {}
     for name, profile in data.items():
         if not name.strip() or not isinstance(profile, dict):
@@ -119,10 +135,12 @@ def decode(kind, data):
         if not isinstance(points, list):
             raise ValueError("点位列表格式错误")
         if not isinstance(profile.get("hotkey", ""), str):
-            raise ValueError("方案快捷键格式错误")
+            raise ValueError("方案热键格式错误")
         meta = {k: profile[k] for k in ("hotkey", "layout") if k in profile}
-        result[name] = {**meta, **options(profile), **limits(profile),
-                        "points": [point(p) for p in points]}
+        defaults = options(profile)
+        result[name] = {**meta, **defaults, **limits(profile),
+                        "point_count": point_count(profile.get("point_count", 1)),
+                        "points": [point(p, defaults) for p in points]}
     return result
 
 

@@ -3,13 +3,14 @@ import ctypes as c
 from ctypes import wintypes as w
 import os
 
-from runner import Halt
+from runner import Halt, FOLLOW_EDGE_PX
 from windows_input import user
 
 for func in ("GetForegroundWindow", "GetAncestor", "WindowFromPoint"):
     getattr(user, func).restype = w.HWND
 user.WindowFromPoint.argtypes = [w.POINT]
 user.GetAncestor.argtypes = [w.HWND, w.UINT]
+user.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 
 
 def pid(hwnd):
@@ -66,7 +67,7 @@ class Target:
         self.alive()
         current, size = geometry(self.hwnd)
         if self.size != size:
-            raise Halt("窗口尺寸或缩放变化")
+            raise Halt("窗口大小或缩放比例已变化")
         return current
 
     def translate(self, point, to_base=False):
@@ -76,26 +77,82 @@ class Target:
 
     def resolve(self, point):
         self.check_focus()
-        if point is None:
-            pt = w.POINT()
-            if not user.GetCursorPos(c.byref(pt)):
-                raise Halt("无法读取鼠标位置")
-            xy = (pt.x, pt.y)
-        else:
-            xy = self.translate(point)
-        self.expected = (point, xy)
-        return xy
+        self.expected = point
+        return self.translate(point)
 
     def confirm(self, xy):
+        if self.translate(self.expected) != xy:
+            raise Halt("目标窗口位置已变化")
+        self.check_point(xy)
+
+    def _hit_window(self, xy):
+        child = user.WindowFromPoint(w.POINT(*xy))
+        if not child or user.GetAncestor(child, 2) != self.hwnd:
+            raise Halt("目标位置被其他窗口遮挡")
+        return child
+
+    def check_point(self, xy):
         left, top = self.check_focus()
         x, y = xy
-        if self.expected[0] is not None and self.translate(self.expected[0]) != xy:
-            raise Halt("目标位置变化")
         if not (left <= x < left + self.size[0] and top <= y < top + self.size[1]):
-            raise Halt("点位不在目标客户区")
-        child = user.WindowFromPoint(w.POINT(x, y))
-        if not child or user.GetAncestor(child, 2) != self.hwnd:
-            raise Halt("目标点位被遮挡")
+            raise Halt("点位超出目标窗口的内容区域")
+        self._hit_window(xy)
+
+    def follow_hit(self):
+        """None means a near miss. Never turn an outside point into a click."""
+        left, top = self.check_focus()
+        xy = cursor_position()
+        x, y = xy
+        width, height, _ = self.size
+        if width <= 0 or height <= 0:
+            raise Halt("目标窗口没有可点击的内容区域")
+        dx = max(left - x, 0, x - (left + width - 1))
+        dy = max(top - y, 0, y - (top + height - 1))
+        if dx * dx + dy * dy > FOLLOW_EDGE_PX ** 2:
+            raise Halt(f"鼠标越界，偏离绑定窗口内容区域超过 {FOLLOW_EDGE_PX} 像素")
+        if dx or dy:
+            return None
+        return self._hit_window(xy), xy
+
+    def click_client(self, hit, button):
+        """Address only the verified foreground control, never the global pointer."""
+        child, xy = hit
+        hwnd = w.HWND(child)
+        local = w.POINT(*xy)
+        rect = w.RECT()
+        if not user.ScreenToClient(hwnd, c.byref(local)) or not user.GetClientRect(hwnd, c.byref(rect)):
+            raise Halt("无法确认鼠标所在控件的位置")
+        if not (0 <= local.x < min(rect.right, 32768) and 0 <= local.y < min(rect.bottom, 32768)):
+            raise Halt("鼠标位于控件的非内容区域")
+        if not user.IsWindowEnabled(hwnd):
+            raise Halt("鼠标所在控件已禁用")
+        # Re-sample after resolving the client coordinates. Discard stale samples.
+        if self.follow_hit() != hit:
+            return False
+        screen = w.POINT(local.x, local.y)
+        if not user.ClientToScreen(hwnd, c.byref(screen)) or (screen.x, screen.y) != xy:
+            return False
+        down, up, key = {"left": (0x0201, 0x0202, 1), "right": (0x0204, 0x0205, 2)}[button]
+        pos = local.x | (local.y << 16)
+        if not user.PostMessageW(hwnd, down, key, pos) or not user.PostMessageW(hwnd, up, 0, pos):
+            raise Halt("绑定窗口未接受点击，请检查窗口权限")
+        return True
+
+
+def cursor_position():
+    cursor = w.POINT()
+    if not user.GetCursorPos(c.byref(cursor)):
+        raise Halt("无法读取鼠标位置")
+    return cursor.x, cursor.y
+
+
+MOUSE_STOP_RADIUS_PX = 4
+
+
+def moved_too_far(actual, expected):
+    dx, dy = actual[0] - expected[0], actual[1] - expected[1]
+    return dx * dx + dy * dy > MOUSE_STOP_RADIUS_PX ** 2
+
 
 class InputCheck:
     """Poll between clicks and during holds, excluding the program's own moves."""
@@ -105,10 +162,7 @@ class InputCheck:
 
     def __call__(self):
         if self.foreground and user.GetForegroundWindow() != self.foreground:
-            raise Halt("前台窗口失焦")
+            raise Halt("前台窗口已失焦")
         if self.xy is not None:
-            cursor = w.POINT()
-            if not user.GetCursorPos(c.byref(cursor)):
-                raise Halt("无法读取光标位置")
-            if (cursor.x, cursor.y) != self.xy:
-                raise Halt("检测到鼠标移动")
+            if moved_too_far(cursor_position(), self.xy):
+                raise Halt(f"检测到鼠标移动，偏离固定点位超过 {MOUSE_STOP_RADIUS_PX} 像素")

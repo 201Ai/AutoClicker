@@ -9,7 +9,7 @@ from storage import AUTO_BACKUP_COUNT, AUTO_BACKUP_DAYS
 class BackupDialog(simpledialog.Dialog):
     def __init__(self, parent, manager):
         self.manager = manager
-        super().__init__(parent, "恢复备份与管理")
+        super().__init__(parent, "备份管理与恢复")
 
     def body(self, master):
         self.attributes("-topmost", True)
@@ -27,7 +27,7 @@ class BackupDialog(simpledialog.Dialog):
         bar.pack(side="right", fill="y")
         self.tree.config(yscrollcommand=bar.set)
         ttk.Label(body, text=f"自动备份合计最多 {AUTO_BACKUP_COUNT} 份，超过 {AUTO_BACKUP_DAYS} 天自动清理。"
-                  "手动备份仅在主动删除时移除。").pack(anchor="w", pady=(10, 0))
+                  "手动备份需自行删除。").pack(anchor="w", pady=(10, 0))
         self.feedback = ttk.Label(body, foreground="#225c96")
         self.feedback.pack(anchor="w", pady=(4, 0))
         return self.tree
@@ -35,12 +35,12 @@ class BackupDialog(simpledialog.Dialog):
     def buttonbox(self):
         row = ttk.Frame(self, padding=(15, 0, 15, 15))
         row.pack(fill="x")
-        self.delete_btn = ttk.Button(row, text="删除选中", command=self.delete_selected)
+        self.delete_btn = ttk.Button(row, text="删除所选备份", command=self.delete_selected)
         self.delete_btn.pack(side="left")
-        self.clean_btn = ttk.Button(row, text="清理过期或超量", command=self.cleanup)
+        self.clean_btn = ttk.Button(row, text="清理旧备份", command=self.cleanup)
         self.clean_btn.pack(side="left", padx=6)
         ttk.Button(row, text="关闭", command=self.cancel).pack(side="right")
-        self.restore_btn = ttk.Button(row, text="恢复选中", command=self.ok)
+        self.restore_btn = ttk.Button(row, text="恢复所选备份", command=self.ok)
         self.restore_btn.pack(side="right", padx=6)
         self.bind("<Escape>", self.cancel)
         self.tree.bind("<<TreeviewSelect>>", self._selection)
@@ -62,7 +62,7 @@ class BackupDialog(simpledialog.Dialog):
                 self.files[iid] = path
         except OSError as exc:
             note = f"读取列表失败，{exc}"
-        self.feedback.config(text=note or ("请选择要管理的备份" if self.files else "暂无备份，请先点击主界面的保存备份"))
+        self.feedback.config(text=note or ("请选择要管理的备份" if self.files else "暂无备份，请先在主界面点击“保存备份”"))
         self.clean_btn.config(state="normal" if self.stale else "disabled")
         self._selection()
 
@@ -91,7 +91,7 @@ class BackupDialog(simpledialog.Dialog):
                 self._delete([self.files[item]])
 
     def cleanup(self):
-        if self.stale and self._confirm("确认清理", f"删除 {len(self.stale)} 份待清理备份？\n删除后无法撤销。"):
+        if self.stale and self._confirm("确认清理", f"确定删除 {len(self.stale)} 份过期、超出保留数量或不完整的备份吗？\n删除后无法撤销。"):
             try:
                 _, stale = self.manager.scan()
             except OSError as exc:

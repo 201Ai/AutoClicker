@@ -5,6 +5,10 @@ import threading
 import time
 
 
+FOLLOW_EDGE_PX = 6
+FOLLOW_EDGE_GRACE_SECONDS = .250
+
+
 def visible(point, layout):
     x, y = point
     return any(l <= x < r and t <= y < b for l, t, r, b, *_ in layout)
@@ -59,6 +63,7 @@ class Runner:
         self.check_input = None
         self.elapsed = self.count = self.cycles = self.index = 0
         self.remaining = task.delay
+        self.outside_since = None
         self.thread = threading.Thread(target=self._execute, args=(task, self.event),
                                        name="clicker", daemon=True)
         try:
@@ -92,7 +97,7 @@ class Runner:
             self.result = str(exc) if "停止" in str(exc) or str(exc).startswith("已") else f"{exc}，已停止"
         except Exception:
             logging.exception("任务异常停止")
-            self.result = "点击失败，已停止，请查看日志"
+            self.result = "点击失败，已停止。请查看 autoclicker.log"
 
     def _tick(self):
         now = self.clock()
@@ -102,16 +107,35 @@ class Runner:
         if self.event.is_set():
             raise Halt("已停止")
         if self.task.deadline and time.time() >= self.task.deadline:
-            raise Halt("已到指定时间")
+            raise Halt("已到今日停止时间")
         if self.task.duration and self.elapsed >= self.task.duration:
-            raise Halt("已达运行时长")
+            raise Halt("已达到设定的运行时间")
         if self.task.guard:
             if self.remaining:
                 self.task.guard.alive()
-            else:
+            elif self.task.points:
                 self.task.guard.check_focus()
+            else:
+                hit = self.task.guard.follow_hit()
+                if hit is not None:
+                    self.outside_since = None
+                elif self.outside_since is None:
+                    self.outside_since = now
+                elif now - self.outside_since >= FOLLOW_EDGE_GRACE_SECONDS:
+                    raise Halt("鼠标持续越界，未及时返回绑定窗口内容区域")
+                return hit
         if self.check_input:
             self.check_input()
+
+    def wait_for_hit(self):
+        # The grace period never suspends stop, focus or duration checks.
+        while True:
+            hit = self._tick()
+            if hit is not None:
+                if not visible(hit[1], self.task.layout):
+                    raise Halt("鼠标超出屏幕")
+                return hit
+            self.event.wait(.015)
 
     def _sleep(self, seconds, countdown=False):
         # Check input even during long waits. Countdown allows switching to the target.
@@ -139,10 +163,15 @@ class Runner:
     def _perform(self, step, button):
         if self.monitors() != self.task.layout:
             raise Halt("显示器布局已变，已停止")
-        xy = self.task.guard.resolve(step.xy) if self.task.guard else step.xy
-        if xy is not None and not visible(xy, self.task.layout):
-            raise Halt("点位超出屏幕，已停止")
-        self.confirm(xy)
+        xy = step.xy
+        if self.task.guard and not self.task.points:
+            self.wait_for_hit()
+        else:
+            if self.task.guard:
+                xy = self.task.guard.resolve(xy)
+            if xy is not None and not visible(xy, self.task.layout):
+                raise Halt("点位超出屏幕，已停止")
+            self.confirm(xy)
         self.hold = step.hold
         self.click(xy, button, self)
         self.count += 1
@@ -165,9 +194,10 @@ class Runner:
                     if index == len(targets)-1 and j == repeats-1:
                         self.cycles += 1
                     if task.max_clicks and self.count >= task.max_clicks:
-                        raise Halt("已达点击上限")
+                        raise Halt("已达到设定的累计点击次数")
                     if task.loop_count and self.cycles >= task.loop_count:
                         return
                     interval = .075 if double and j % 2 == 0 else step.interval
-                    delay = interval - (self.elapsed - start)
+                    # Time spent outside the window must not shorten the next wait.
+                    delay = interval if task.guard and not task.points else interval - (self.elapsed - start)
                     self._sleep(delay if delay > 0 else interval)
