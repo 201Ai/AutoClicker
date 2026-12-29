@@ -1,0 +1,189 @@
+"""Validated, versioned local storage with atomic writes and rolling backups."""
+import json
+import math
+import os
+import re
+import tempfile
+import time
+from pathlib import Path
+
+VERSION = "1.2.0"
+SCHEMA = 3
+MAX_INTERVAL = 9999
+MAX_LOOP = 99999
+DEFAULT_KEYS = {"f2_hotkey": "f2", "f4_hotkey": "f4", "panic_hotkey": "ctrl+alt+esc",
+                "pause_hotkey": "f6"}
+
+
+def parameters(interval, loops, button):
+    if isinstance(interval, bool) or not isinstance(interval, (int, float)):
+        raise ValueError("点击间隔必须是数字")
+    if not 0.05 <= interval <= MAX_INTERVAL or not math.isfinite(interval):
+        raise ValueError("间隔应在 0.05 至 9999 秒之间")
+    if type(loops) is not int or not 0 <= loops <= MAX_LOOP:
+        raise ValueError("循环次数必须是 0 至 99999 的整数")
+    if button not in ("left", "right"):
+        raise ValueError("鼠标按键无效")
+    return dict(interval=interval, loop_count=loops, button=button)
+
+
+def options(data):
+    if not isinstance(data, dict):
+        raise ValueError("点击设置格式错误")
+    return parameters(data.get("interval", 0.5), data.get("loop_count", 0),
+                      data.get("button", "left"))
+
+
+ACTIONS = {"": "跟随方案", "left": "左键", "right": "右键", "middle": "中键",
+           "double": "左键双击", "hold": "左键长按"}
+
+
+def point(value):
+    if isinstance(value, (tuple, list)) and len(value) == 2:
+        value = dict(x=value[0], y=value[1])
+    if not isinstance(value, dict) or not all(type(value.get(k)) is int and
+            -(2**31) <= value[k] < 2**31 for k in ("x", "y")):
+        raise ValueError("点位坐标应为整数")
+    p = dict({"interval": None, "button": "", "count": 1, "hold": .5}, **value)
+    if not isinstance(p["button"], str) or p["button"] not in ACTIONS:
+        raise ValueError("无效的点位动作")
+    if type(p["count"]) is not int or not 1 <= p["count"] <= MAX_LOOP:
+        raise ValueError("点位次数范围为 1 至 99999")
+    if p["interval"] is not None:
+        parameters(p["interval"], 0, "left")
+    parameters(p["hold"], 0, "left")
+    return p
+
+
+def limits(data):
+    if not isinstance(data, dict):
+        raise ValueError("停止条件格式错误")
+    origin = data.get("origin")
+    if origin is not None and (not isinstance(origin, list) or len(origin) != 2 or
+                               not all(type(n) is int for n in origin)):
+        raise ValueError("绑定原点无效")
+    values = {"delay": 0, "duration": 0, "max_clicks": 0, "until": "", "origin": None, **data}
+    for key in ("delay", "duration"):
+        n = values[key]
+        if type(n) not in (int, float) or not 0 <= n <= 86400:
+            raise ValueError("倒计时和时长范围为 0 至 86400 秒")
+    if type(values["max_clicks"]) is not int or not 0 <= values["max_clicks"] <= 999999999:
+        raise ValueError("点击上限应为 0 至 999999999 的整数")
+    clock = values["until"]
+    if not isinstance(clock, str) or (clock and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?", clock)):
+        raise ValueError("请按 24 小时制填写 HH:MM 或 HH:MM:SS")
+    return {k: values[k] for k in ("delay", "duration", "max_clicks", "until", "origin")}
+
+
+def decode(kind, data):
+    if not isinstance(data, dict):
+        raise ValueError("配置应为对象")
+    # A legacy profile may itself be named "version".
+    if "version" in data and not isinstance(data["version"], dict):
+        if data["version"] not in (2, SCHEMA) or kind not in data or not isinstance(data[kind], dict):
+            raise ValueError("不支持的配置版本")
+        data = data[kind]
+    if kind == "settings":
+        if data.get("mode", "fixed") not in ("fixed", "follow"):
+            raise ValueError("未知模式")
+        for key in (*DEFAULT_KEYS, "geo", "current_profile"):
+            if not isinstance(data.get(key, ""), str):
+                raise ValueError("设置字段格式错误")
+        if type(data.get("topmost", True)) is not bool:
+            raise ValueError("置顶设置格式错误")
+        follow = data.get("follow", {})
+        if data.get("unit", "秒") not in ("秒", "毫秒"):
+            raise ValueError("时间单位无效")
+        return {**DEFAULT_KEYS, **data, "follow": {**options(follow), **limits(follow)}}
+    result = {}
+    for name, profile in data.items():
+        if not name.strip() or not isinstance(profile, dict):
+            raise ValueError("方案名称或结构无效")
+        points = profile.get("points")
+        if not isinstance(points, list):
+            raise ValueError("点位列表格式错误")
+        if not isinstance(profile.get("hotkey", ""), str):
+            raise ValueError("方案快捷键格式错误")
+        result[name] = {**profile, **options(profile), **limits(profile),
+                        "points": [point(p) for p in points]}
+    return result
+
+
+def atomic_write(path, payload):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, prefix=".ac-") as f:
+        tmp = Path(f.name)
+        try:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        except OSError:
+            f.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+class Store:
+    def __init__(self, folder, kind):
+        self.kind = kind
+        self.path = Path(folder) / (kind + ".json")
+        self.backups = self.path.parent / "backups"
+        self.previous = None
+        self.locked = True
+
+    def parse(self, raw):
+        return decode(self.kind, json.loads(raw.decode("utf-8-sig")))
+
+    def load(self):
+        self.locked = True
+        try:
+            self.previous = self.path.read_bytes()
+        except FileNotFoundError:
+            self.previous = None
+        data = self.parse(self.previous) if self.previous is not None else decode(self.kind, {})
+        self.locked = False
+        return data
+
+    def history(self):
+        return sorted(self.backups.glob(self.kind + "-*.json"), reverse=True)
+
+    def recover(self, backup):
+        raw = backup.read_bytes()
+        data = self.parse(raw)
+        # Never discard a damaged original, even on explicit recovery.
+        if self.previous is not None:
+            self.backups.mkdir(exist_ok=True)
+            atomic_write(self.backups / f"original-{self.kind}-{time.time_ns()}.bak", self.previous)
+        self.locked = False
+        try:
+            self.save(data, restoring=True)
+        except (ValueError, OSError):
+            self.locked = True
+            raise
+        return data
+
+    def save(self, data, restoring=False):
+        if self.locked:
+            raise ValueError(f"{self.path.name} 已保护，无法写入")
+        payload = json.dumps({"version": SCHEMA, self.kind: data}, ensure_ascii=False,
+                             allow_nan=False, indent=2).encode("utf-8")
+        self.parse(payload)
+        try:
+            disk = self.path.read_bytes()
+        except FileNotFoundError:
+            disk = None
+        if disk != self.previous:
+            raise ValueError(f"{self.path.name} 已被外部修改，请重新加载")
+        if disk == payload:
+            return
+        if disk is not None and not restoring:
+            self.parse(disk)
+            self.backups.mkdir(exist_ok=True)
+            atomic_write(self.backups / f"{self.kind}-{time.time_ns()}.json", disk)
+            for old in self.history()[10:]:
+                old.unlink(missing_ok=True)
+        atomic_write(self.path, payload)
+        self.previous = payload
