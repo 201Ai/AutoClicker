@@ -26,7 +26,7 @@ class TestOptions(unittest.TestCase):
         self.assertEqual(old["follow"]["loop_count"], 0)
         self.assertEqual((old["marker_opacity"], old["radius"]), (100, 21))
         self.assertNotIn("unit", old)
-        for key, bad in (("marker_opacity", -1), ("marker_opacity", 101), ("marker_opacity", .5),
+        for key, bad in (("marker_opacity", .5),
                          ("radius", 14), ("radius", 37), ("radius", True)):
             with self.assertRaises(ValueError):
                 decode("settings", {key: bad})
@@ -190,9 +190,10 @@ class TestTarget(unittest.TestCase):
         with patch.object(tw, "user") as user:
             user.GetForegroundWindow.return_value = 33
             user.GetCursorPos.return_value = True  # reports (0, 0)
-            tw.InputCheck((4, 0), False)()
+            tw.InputCheck((8, 0), False)()
+            tw.InputCheck((3, 3), False)()
             with self.assertRaisesRegex(Halt, "鼠标移动"):
-                tw.InputCheck((3, 3), False)()
+                tw.InputCheck((6, 6), False)()
             with self.assertRaisesRegex(Halt, "鼠标移动"):
                 tw.InputCheck((-123, 13), False)()
             follow = tw.InputCheck(None, False)
@@ -314,6 +315,9 @@ class TestUI(unittest.TestCase):
         (self.d / "profiles.json").write_text(json.dumps({"A": dict(points=[[2,3], [4,5]], interval=.05,
              hotkey="ctrl+1"), "B": dict(points=[[-300, 9]], hotkey="ctrl+2")}))
         self.addCleanup(self.collect_ui)
+        tray = patch.object(ac, "Tray")
+        tray.start()
+        self.addCleanup(tray.stop)
         self.root = ac.tk.Tk()
         self.root.attributes("-alpha", 0)
         self.click = Mock()
@@ -324,6 +328,248 @@ class TestUI(unittest.TestCase):
     def collect_ui(self):
         self.gui = self.app = self.root = self.keys = self.click = None
         gc.collect()
+
+    def test_minimize_preference(self):
+        a = self.gui
+        self.assertEqual(a.settings["minimize"], "保留任务栏图标")
+        a.apply_preferences(dict(minimize="最小化到托盘"))
+        self.assertEqual(a.settings_store.load()["minimize"], "最小化到托盘")
+        a.tray.ready = True
+        a.root.iconify()
+        a.root.update()
+        self.assertEqual(a.root.state(), "withdrawn")
+        self.assertTrue(a.minimized)
+        a._tray_action("show")
+        a.root.update()
+        self.assertFalse(a.minimized)
+        self.assertFalse(a.runner.busy)
+        a.tray.close.assert_not_called()
+
+    def test_editor_marker_recapture(self):
+        a = self.gui
+        a.tree.selection_set("0")
+        a._draw()
+        seen = []
+        def edit():
+            form = next(w for w in self.root.winfo_children() if isinstance(w, ac.PointForm))
+            try:
+                seen.append(bool(a.overlay.windows))
+                with patch("point_editor.pick_position", side_effect=[None, (220, 210)]):
+                    form.x.set("150")
+                    form.y.set("160")
+                    form.recapture()
+                    seen.append((form.x.get(), form.y.get()))
+                    form.recapture()
+                    seen.append((form.x.get(), form.y.get()))
+            finally:
+                form.cancel()
+        self.root.after(180, edit)
+        with patch.object(ac.Overlay, "show") as preview:
+            a._edit()
+            self.assertIn([(220, 210)], [call.args[1] for call in preview.call_args_list])
+        self.assertEqual(seen, [False, ("150", "160"), ("220", "210")])
+        self.assertEqual(a._target()["points"][0]["x"], 2)
+
+    def test_fixed_action_choices(self):
+        a = self.gui
+        a.tree.selection_set("0")
+        self.assertEqual(tuple(a.action_box["values"]), tuple(ac.ACTIONS.values()))
+        for i, key in enumerate(ac.ACTIONS):
+            a.action_box.current(i)
+            a.action_box.event_generate("<<ComboboxSelected>>")
+            a._apply_selected()
+            profile = a.profile_store.load()["A"]
+            self.assertEqual(profile["button"], key)
+            self.assertEqual(profile["points"][0]["button"], key)
+            self.assertEqual(profile["points"][1]["button"], "left")
+
+    def test_temporary_manager_sort(self):
+        a = self.gui
+        seen = []
+        def inspect():
+            d = next(w for w in self.root.winfo_children() if isinstance(w, ac.Manager))
+            try:
+                d.tree.selection_set(["A", "B"])
+                for col in ("名称", "收藏", "分组"):
+                    for n in range(2):
+                        d.tk.call(d.tree.heading(col)["command"])
+                        seen.append((d.tree.get_children(), d.tree.heading(col)["text"], len(d.tree.selection()), d.begin("A")))
+                d.manual()
+                seen.append(d.tree.get_children())
+            finally:
+                d.destroy()
+        self.root.after(150, inspect)
+        a._manage()
+        self.assertEqual(seen[1], (("B", "A"), "名称 ▼", 2, None))
+        self.assertEqual(seen[-1], ("A", "B"))
+        self.assertEqual(list(a.profiles), ["A", "B"])
+
+    def test_progress_geometry_and_point_toolbar(self):
+        a = self.gui
+        self.assertNotIn("编辑", [w.cget("text") for w in a.point_tools.winfo_children()])
+        for _ in range(2):
+            for requested in ("100x100", "1100x900"):
+                self.root.geometry(requested)
+                self.root.update()
+                before = self.root.geometry(), self.root.minsize()
+                table_height = a.point_table.winfo_height()
+                with patch.object(a, "runner") as r:
+                    r.task = Mock(points=[], duration=10, loop_count=0, max_clicks=0, compat_click=False)
+                    r.elapsed, r.count, r.cycles, r.remaining = 4, 3, 2, 0
+                    for r.busy in (True, False):
+                        a._editing(not r.busy)
+                        a._statistics()
+                        self.root.update_idletasks()
+                        a._check_size()
+                        self.root.update_idletasks()
+                        self.assertEqual(before, (self.root.geometry(), self.root.minsize()))
+                        self.assertEqual(bool(a.progress_row.winfo_ismapped()), r.busy)
+                        self.assertLessEqual(a.footer_hint.winfo_rooty()+a.footer_hint.winfo_height(),
+                                             self.root.winfo_rooty()+self.root.winfo_height())
+                        if r.busy:
+                            self.assertLess(a.point_table.winfo_height(), table_height)
+                        else:
+                            self.assertEqual(a.point_table.winfo_height(), table_height)
+            a._view()
+
+    def test_double_click_preserves_batch(self):
+        a = self.gui
+        a.tree.selection_set(("0", "1"))
+        a._drag_start("0")
+        a.tree.selection_set("0")
+        with patch.object(a, "_edit") as edit:
+            a._double_click(Mock(y=a.tree.bbox("0")[1]+3))
+            edit.assert_called_once()
+        self.assertEqual(a._selected(), [0, 1])
+
+    def test_conditional_progress(self):
+        a = self.gui
+        self.assertFalse(a.progress_row.winfo_manager())
+        with patch.object(a, "runner") as r:
+            r.task = Mock(points=[], duration=10, loop_count=4, max_clicks=0, compat_click=False)
+            r.busy, r.elapsed, r.count, r.cycles, r.remaining = True, 4, 3, 2, 0
+            a._statistics()
+            self.assertIn("50%", a.progress_label.cget("text"))
+            self.assertTrue(a.progress_row.winfo_manager())
+            r.task.duration = r.task.loop_count = 0
+            a._statistics()
+            self.assertFalse(a.progress_row.winfo_manager())
+
+    def test_move_threshold(self):
+        self.assertFalse(tw.moved_too_far((8, 0), (0, 0)))
+        self.assertTrue(tw.moved_too_far((8, 1), (0, 0)))
+        self.assertTrue(tw.moved_too_far((9, 0), (0, 0)))
+
+    def test_drag_guides_and_persistence(self):
+        a = self.gui
+        states = []
+        def drag(tree):
+            first, last = tree.get_children()
+            x, y, _, h = tree.bbox(first)
+            tree.event_generate("<ButtonPress-1>", x=x+10, y=y+h//2)
+            y = tree.bbox(last)[1]+h-3
+            tree.event_generate("<B1-Motion>", x=x+10, y=y)
+            tree.update_idletasks()
+            states.append(bool(tree.place_slaves()))
+            tree.event_generate("<ButtonRelease-1>", x=x+10, y=y)
+            states.append(bool(tree.place_slaves()))
+        drag(a.tree)
+        self.assertEqual([p["x"] for p in a.profile_store.load()["A"]["points"]], [4, 2])
+        def inspect():
+            dlg = next(w for w in self.root.winfo_children() if isinstance(w, ac.Manager))
+            try:
+                drag(dlg.tree)
+            finally:
+                dlg.destroy()
+        self.root.after(150, inspect)
+        a._manage()
+        self.assertEqual(states, [True, False, True, False])
+        self.assertEqual(list(a.profile_store.load()), ["B", "A"])
+
+    def test_compact_numbered_point_edit(self):
+        a = self.gui
+        a._view()
+        self.root.update()
+        self.assertTrue(a.loop_spin.winfo_ismapped())
+        self.assertNotIn("f2_hotkey", a._active_keys(a.keys))
+        self.assertFalse(hasattr(a.time_hint, "_hint"))
+        self.assertTrue(a.loop_spin.instate(["disabled"]))
+        a.tree.selection_set("0")
+        with patch.object(a, "_dialog") as dialog:
+            for op in ("edit", "undo", "delete", "clear", "up", "down"):
+                a._edit(op)
+            a._manage()
+            a._drop([0], 2)
+            dialog.assert_not_called()
+        self.assertEqual([p["x"] for p in a._target()["points"]], [2, 4])
+        self.assertIsNone(a._drag_start("0"))
+        a._view()
+        self.assertFalse(a.loop_spin.instate(["disabled"]))
+        a.loop_var.set("27")
+        a.tree.selection_set("0")
+        checks = []
+        def edit():
+            form = next(w for w in self.root.winfo_children() if isinstance(w, ac.PointForm))
+            checks.append(hasattr(form, "capture_btn"))
+            with patch("point_editor.messagebox.showwarning"):
+                for raw in ["", "0", "-1", "a", "1.2", "3"]:
+                    form.order.set(raw)
+                    checks.append(not form.validate())
+            form.order.set("2")
+            form.ok()
+        self.root.after(150, edit)
+        a._edit()
+        self.assertEqual(checks, [True]*7)
+        self.assertEqual([p["x"] for p in a.profile_store.load()["A"]["points"]], [4, 2])
+        self.assertEqual(a.loop_var.get(), "27")
+        self.assertIn("f2_hotkey", a._active_keys(a.keys))
+
+    def test_point_table_size_across_views(self):
+        a = self.gui
+        a._target()["points"] *= 25
+        a._points()
+        changes = []
+        def bounds():
+            return (a.tree.winfo_width(), a.tree.winfo_height(),
+                    a.tree.winfo_rooty()-self.root.winfo_rooty())
+        a.tree.bind("<Configure>", lambda _: changes.append(bounds()), add="+")
+        for size in ("100x100", "1100x950", "zoomed"):
+            if size == "zoomed":
+                self.root.state(size)
+            else:
+                self.root.geometry(size)
+            self.root.update()
+            original = bounds()
+            a.tree.selection_set("49")
+            a.tree.see("49")
+            self.root.update()
+            for _ in range(4):
+                changes.clear()
+                a._view()
+                self.root.update()
+                self.assertEqual(original, bounds())
+                self.assertTrue(all(item == original for item in changes), changes)
+                self.assertTrue(a.tree.bbox("49"))
+                self.assertEqual(a._selected(), [49])
+                self.assertLessEqual(a.footer_hint.winfo_rooty()+a.footer_hint.winfo_height(),
+                                     self.root.winfo_rooty()+self.root.winfo_height())
+
+    def test_editor_inputs_align(self):
+        a = self.gui
+        for selection in (("0",), ("0", "1")):
+            a.tree.selection_set(selection)
+            positions = []
+            def inspect():
+                form = next(w for w in self.root.winfo_children() if isinstance(w, ac.PointForm))
+                try:
+                    for widget in form.inputs.values():
+                        positions.append((widget.winfo_rootx(), widget.winfo_width()))
+                finally:
+                    form.cancel()
+            self.root.after(180, inspect)
+            a._edit()
+            self.assertEqual(len(positions), 7 if len(selection) == 1 else 4)
+            self.assertEqual(len(set(positions)), 1)
 
     def test_compact_preserves_rules_and_layout(self):
         a = self.gui
@@ -347,7 +593,7 @@ class TestUI(unittest.TestCase):
         a.mode_fixed_rb.invoke()
         self.root.update()
         self.assertTrue(a.profile_cb.winfo_ismapped())
-        self.assertLessEqual(a.compact_hint.winfo_rooty() + a.compact_hint.winfo_height(),
+        self.assertLessEqual(a.footer_hint.winfo_rooty() + a.footer_hint.winfo_height(),
                              self.root.winfo_rooty() + self.root.winfo_height())
         self.assertFalse(a.point_tools.winfo_ismapped())
 
@@ -362,6 +608,9 @@ class TestUI(unittest.TestCase):
         a._collapse()
         self.root.update()
         self.assertTrue(a.mini.winfo_viewable())
+        self.assertNotIn("f2_hotkey", a._active_keys(a.keys))
+        a._capture((2, 4))
+        self.assertEqual(len(a._target()["points"]), 2)
         left, top, right, bottom = ac.win.frame_rect(a.mini)
         expected = ac.win.centered(bounds, (right-left, bottom-top), ac.win.work_area(bounds))
         self.assertEqual((left, top), expected)
@@ -417,16 +666,138 @@ class TestUI(unittest.TestCase):
         self.assertEqual(merge_profiles(source, source, lambda name: None), source)
         self.assertEqual(decode("profiles", merged), merged)
 
+    def test_sound_migration_and_limits(self):
+        from storage import sound_settings
+        old = {"开始": 0, "停止": 73, "完成": 79, "采集": 65, "异常停止": 45}
+        self.assertEqual(sound_settings(old), dict(normal=True, alert=True, muted=False, volume=45))
+        off = sound_settings(dict.fromkeys(old, 0))
+        self.assertFalse(off["alert"] or off["normal"])
+        old["异常停止"] = 0
+        self.assertEqual(sound_settings(old), dict(normal=True, alert=False, muted=False, volume=65))
+        for invalid in (dict(volume=101), dict(volume=-1), dict(volume=True), dict(alert=1),
+                        dict(normal=None), dict(muted="yes")):
+            with self.assertRaises(ValueError):
+                sound_settings({**off, **invalid})
+
+    def test_sound_events_and_input_reversion(self):
+        import preferences_ui as audio
+        a = self.gui
+        with patch.object(audio.threading, "Thread", side_effect=lambda target, daemon: Mock(start=target)), \
+             patch.object(audio.winsound, "PlaySound") as play:
+            for normal in (True, False):
+                for alert in (True, False):
+                    for muted in (True, False):
+                        for volume in (0, 37, 100):
+                            a.settings["sounds"] = dict(normal=normal, alert=alert, muted=muted, volume=volume)
+                            for event in ("开始", "停止", "采集", "完成", "异常提示音"):
+                                play.reset_mock()
+                                audio._last_played.clear()
+                                audio.notify(a.settings, event)
+                                enabled = alert if event == "异常提示音" else normal
+                                self.assertEqual(play.call_count, int(enabled and not muted and volume > 0))
+                                if play.called:
+                                    self.assertEqual(play.call_args.args[0], audio.tone(event, volume))
+            play.reset_mock()
+            audio._last_played.clear()
+            a.settings["sounds"] = dict(normal=False, alert=True, muted=False, volume=36)
+            a.loop_var.set("-1")
+            a._snapshot(manual=False)
+            play.assert_not_called()
+            self.assertFalse(a._commit())
+            self.assertTrue(a._commit())
+            play.assert_called_once()
+            self.assertEqual(play.call_args.args[0], audio.tone("异常提示音", 36))
+
+    def test_cue_shapes_and_cooldown(self):
+        import preferences_ui as audio
+        from array import array
+        import wave
+        import io
+        waves = set()
+        for name, duration in zip(("采集", "开始", "停止", "完成", "异常提示音"), (42, 92, 100, 172, 340)):
+            with wave.open(io.BytesIO(audio.tone(name, 100))) as wav:
+                self.assertEqual(wav.getnframes(), duration * 16)
+                frames = wav.readframes(wav.getnframes())
+                waves.add(frames)
+                samples = array("h", frames)
+                self.assertTrue(0 < max(map(abs, samples)) < 32767)
+                self.assertEqual((samples[0], samples[-1]), (0, 0))
+        self.assertEqual(len(waves), 5)
+        self.assertFalse(any(samples[86*16:104*16]))
+        settings = dict(sounds=dict(normal=True, alert=True, muted=False, volume=45))
+        with patch.object(audio, "_last_played", {}), patch.object(audio, "time") as clock, patch.object(audio.threading, "Thread") as thread:
+            for t, name in [(1, "异常提示音"), (1.1, "开始"), (1.4, "异常提示音"), (1.6, "异常提示音")]:
+                clock.monotonic.return_value = t
+                audio.notify(settings, name)
+            self.assertEqual(thread.call_count, 2)
+
+    def test_mini_opacity_preview_and_cancel(self):
+        a = self.gui
+        a._collapse()
+        seen = []
+        def edit(save):
+            dlg = next(w for w in a.mini.winfo_children() if isinstance(w, ac.Preferences))
+            try:
+                dlg.opacity.set(37)
+                seen.append(round(a.mini.attributes("-alpha") * 100))
+                if save:
+                    next(w for w in dlg.winfo_children()
+                         if isinstance(w, ac.ttk.Button) and w.cget("text") == "确定").invoke()
+            finally:
+                if dlg.winfo_exists():
+                    dlg.destroy()
+        for save, expected in [(False, 95), (True, 37)]:
+            self.root.after(120, edit, save)
+            a._preferences()
+            self.assertEqual(round(a.mini.attributes("-alpha") * 100), expected)
+        self.assertEqual(seen, [37, 37])
+        self.assertEqual(a.settings_store.load()["mini_opacity"], 37)
+        a._expand()
+
+    def test_sound_mute_restore_and_cancel(self):
+        a = self.gui
+        checks = []
+        def change(first, save):
+            dlg = next(w for w in self.root.winfo_children() if isinstance(w, ac.Preferences))
+            try:
+                if first:
+                    dlg.switches["alert"].set(False)
+                    dlg.switches["normal"].set(True)
+                    dlg.volume.set(63)
+                checks.append(dlg.mute_btn.cget("text"))
+                dlg.mute_btn.invoke()
+                checks.append(dlg.mute_btn.cget("text"))
+                if save:
+                    next(w for w in dlg.winfo_children()
+                         if isinstance(w, ac.ttk.Button) and w.cget("text") == "确定").invoke()
+            finally:
+                if dlg.winfo_exists():
+                    dlg.destroy()
+        for first, save, muted in [(True, True, True), (False, False, True), (False, True, False)]:
+            self.root.after(140, change, first, save)
+            a._preferences()
+            expected = dict(normal=True, alert=False, volume=63, muted=muted)
+            self.assertEqual(a.settings_store.load()["sounds"], expected)
+            self.assertEqual(a.settings["sounds"], expected)
+            a._snapshot(manual=True)
+            self.assertEqual(a.backups.read(a.backups.scan()[0][0])["settings"]["sounds"], expected)
+        self.assertEqual(checks, ["全部静音", "恢复音量", "恢复音量", "全部静音", "恢复音量", "全部静音"])
+
     def test_preferences_validation_and_roundtrip(self):
         settings = decode("settings", {})
         self.assertEqual(settings["view"], "高级")
-        self.assertEqual([k for k, v in settings["sounds"].items() if v], ["异常停止"])
+        self.assertEqual(settings["sounds"], dict(normal=False, alert=True, muted=False, volume=45))
         settings.update(theme="深色", view="简洁", trigger="按住")
         self.assertEqual(decode("settings", settings), settings)
         with self.assertRaises(ValueError):
             decode("settings", dict(settings, f4_hotkey="ctrl+f4"))
-        with self.assertRaises(ValueError):
-            decode("settings", dict(settings, mini_opacity=0))
+        self.assertEqual(settings["mini_opacity"], 95)
+        for key in ("marker_opacity", "mini_opacity"):
+            for value, wanted in [(-1, 30), (0, 30), (29, 30), (30, 30), (64, 64), (101, 100)]:
+                self.assertEqual(decode("settings", {key: value})[key], wanted)
+            for value in (False, None, "35", 32.5):
+                with self.assertRaises(ValueError):
+                    decode("settings", {key: value})
 
     def test_selected_and_new_points_are_independent(self):
         a = self.gui
@@ -434,7 +805,7 @@ class TestUI(unittest.TestCase):
             manager = next(w for w in self.root.winfo_children() if isinstance(w, ac.Manager))
             with patch("profiles_ui.ask_name", return_value="New"):
                 manager.rename_btn.invoke()
-            manager.accept()
+            manager.destroy()
         self.root.after(120, rename)
         a._manage()
         self.assertEqual(a.current, "New")
@@ -584,14 +955,208 @@ class TestUI(unittest.TestCase):
     def test_shortcut_label_and_clear(self):
         a = self.gui
         self.assertEqual(a.shortcut.cget("text"), "Ctrl+1")
-        with patch.object(a, "_dialog", side_effect=["", "alt+8"]):
-            a.shortcut.invoke()
-            self.assertEqual(a.shortcut.cget("text"), "点击添加热键")
-            a.shortcut.invoke()
+        results = []
+        def change():
+            dlg = next(w for w in self.root.winfo_children() if isinstance(w, ac.Manager))
+            with patch.object(a, "_record", return_value="alt+8"):
+                dlg.clear_btn.invoke()
+                results.append(dlg.tree.set("A", "热键"))
+                dlg.key_btn.invoke()
+            dlg.destroy()
+        self.root.after(140, change)
+        a._manage()
+        self.assertEqual(results, ["未设置"])
+        self.assertEqual(a.profile_store.load()["A"]["hotkey"], "alt+8")
         self.assertEqual(a.shortcut.cget("text"), "Alt+8")
-        self.assertIs(a.shortcut.master, a.profile_cb.master)
-        self.assertIsNot(a.shortcut.master, a.key_buttons["f4_hotkey"].master)
-        self.assertEqual(a.shortcut.winfo_class(), a.key_buttons["f4_hotkey"].winfo_class())
+        self.assertEqual(a.shortcut.winfo_class(), "TLabel")
+        a._view()
+        self.root.update()
+        self.assertTrue(a.shortcut.winfo_ismapped())
+        a._switch("B")
+        self.assertEqual(a.shortcut.cget("text"), "Ctrl+2")
+
+    def test_settings_shortcuts_and_compact_lock(self):
+        a = self.gui
+        states = []
+        def edit():
+            dlg = next(w for w in self.root.winfo_children() if isinstance(w, ac.Preferences))
+            tabs = next(w for w in dlg.winfo_children() if isinstance(w, ac.ttk.Notebook))
+            tabs.select(1)
+            self.root.update_idletasks()
+            states.append(tabs.tab(1, "text") == "快捷键" and all(
+                btn.winfo_viewable() for btn in dlg.key_buttons.values()))
+            with patch.object(a, "_record", side_effect=["f7", "f8", "ctrl+f9"]):
+                for btn in dlg.key_buttons.values():
+                    states.append(btn.instate(["disabled"]))
+                    btn.invoke()
+            next(w for w in dlg.winfo_children() if isinstance(w, ac.ttk.Button) and w.cget("text") == "确定").invoke()
+        self.root.after(140, edit)
+        a._preferences()
+        self.assertIn("F7", a.point_hint.cget("text"))
+        self.assertEqual(a.points_frame.cget("text"), "点位列表")
+        self.assertIn("F8", a.start_btn.cget("text"))
+        self.assertIn("Ctrl+F9", a.footer_hint.cget("text"))
+        a._view()
+        self.root.after(140, edit)
+        a._preferences()
+        self.assertEqual(states, [True] + [False]*3 + [True]*4)
+        self.assertEqual(a.settings_store.load()["panic_hotkey"], "ctrl+f9")
+
+    def test_record_errors_and_timer(self):
+        a = self.gui
+        seen = []
+        def interact():
+            dlg = next(w for w in self.root.winfo_children() if isinstance(w, ac.tk.Toplevel) and w.title() == title)
+            label, row = dlg.winfo_children()
+            ok, cancel = row.winfo_children()
+            seen.append(dlg.title())
+            dlg.focus_force()
+            ok.invoke()
+            seen.append(label.cget("text"))
+            def retry():
+                seen.append(label.cget("text"))
+                dlg.event_generate("<KeyPress>", keycode=65)
+                seen.append(label.cget("text"))
+                dlg.event_generate("<KeyPress>", keycode=113)
+                seen.append(label.cget("text"))
+                dlg.event_generate("<KeyPress>", keycode=120)
+                seen.append(label.cget("text"))
+                def finish():
+                    seen.append(label.cget("text"))
+                    ok.invoke()
+                    if dlg.winfo_exists():
+                        cancel.invoke()
+                dlg.after(1600, finish)
+            dlg.after(1600, retry)
+        for action, title in [("panic_hotkey", "快捷键 · 紧急停止"), ("switch:A", "热键 · A")]:
+            seen.clear()
+            self.root.after(150, interact)
+            with patch.object(ac.win.user, "GetKeyState", return_value=0), patch.object(ac, "notify") as sound:
+                key = a._record(action, self.root, a._all_keys(a.keys))
+            self.assertEqual(key, "f9")
+            self.assertEqual(seen, [title, "该按键暂不支持", "请按功能键或组合键", "该按键暂不支持",
+                                    "热键已占用，请选择其他按键", "F9", "F9"])
+            self.assertEqual(sound.call_count, 3)
+            sound.assert_called_with(a.settings, "异常提示音")
+
+    def test_modes_minimum_and_resize_roundtrip(self):
+        a = self.gui
+        for _ in range(2):
+            for button in (a.mode_follow_rb, a.mode_fixed_rb):
+                button.invoke()
+                self.root.geometry("100x100")
+                self.root.update()
+                self.assertGreaterEqual(a.canvas.winfo_height(), a.content.winfo_reqheight())
+                self.assertGreaterEqual(a.canvas.winfo_width(), a.content.winfo_reqwidth())
+                self.assertTrue(a.footer_hint.winfo_ismapped())
+                self.assertLessEqual(a.footer_hint.winfo_rooty()+a.footer_hint.winfo_height(),
+                                     self.root.winfo_rooty()+self.root.winfo_height())
+                before = self.root.minsize()
+                self.root.geometry("1100x900")
+                self.root.update()
+                a._resize()
+                self.assertEqual(before, self.root.minsize())
+            a._view()
+
+    def test_settings_apply_cancel_and_tabs(self):
+        a = self.gui
+        checks = []
+        def interact():
+            dlg = next(w for w in self.root.winfo_children() if isinstance(w, ac.Preferences))
+            try:
+                tabs = next(w for w in dlg.winfo_children() if isinstance(w, ac.ttk.Notebook))
+                checks.append(dlg.apply_btn.instate(["disabled"]))
+                dlg.opacity.set(68)
+                tabs.select(2)
+                checks.append(a.settings["mini_opacity"])
+                dlg.volume.set(26)
+                dlg.apply_btn.invoke()
+                checks.extend([dlg.apply_btn.instate(["disabled"]), a.settings_store.load()["mini_opacity"]])
+                dlg.volume.set(70)
+                dlg.opacity.set(80)
+                tabs.select(0)
+                checks.append(dlg.opacity.get())
+            finally:
+                dlg.destroy()
+        self.root.after(160, interact)
+        a._preferences()
+        self.assertEqual(checks, [True, 95, True, 68, 80])
+        self.assertEqual(a.settings["sounds"]["volume"], 26)
+        self.assertEqual(a.settings["mini_opacity"], 68)
+
+    def test_conflict_reject_and_manager_rollback(self):
+        a = self.gui
+        old = a.keys.copy()
+        def configure(keys):
+            if "f9" in keys.values():
+                raise ValueError("F9 被占用")
+            return 1
+        a.hotkeys.configure.side_effect = configure
+        with patch.object(ac, "notify") as sound:
+            with self.assertRaisesRegex(ValueError, "被占用"):
+                a.apply_preferences(dict(f4_hotkey="f9"))
+            self.assertEqual(a.keys, old)
+            self.assertEqual(a.settings_store.load()["f4_hotkey"], old["f4_hotkey"])
+            def edit():
+                dlg = next(w for w in self.root.winfo_children() if isinstance(w, ac.Manager))
+                try:
+                    with patch.object(a, "_record", return_value="f9"), patch("profiles_ui.messagebox.showerror"):
+                        dlg.key_btn.invoke()
+                    with patch("profiles_ui.ask_name", return_value="即时"):
+                        dlg.group_btn.invoke()
+                finally:
+                    dlg.destroy()
+            self.root.after(150, edit)
+            a._manage()
+            self.assertEqual(sound.call_count, 2)
+            self.assertEqual(a.profile_store.load()["A"]["hotkey"], "ctrl+1")
+            self.assertEqual(a.profile_store.load()["A"]["group"], "即时")
+
+    def test_manager_import_commit_and_reject_conflict(self):
+        a = self.gui
+        path = self.d / "import.json"
+        checks = []
+        def inspect():
+            dlg = next(w for w in self.root.winfo_children() if isinstance(w, ac.Manager))
+            try:
+                with patch("profiles_ui.filedialog.askopenfilename", return_value=str(path)), \
+                     patch("profiles_ui.messagebox.showinfo"), patch("profiles_ui.messagebox.showerror"):
+                    for name, key in [("new", "alt+6"), ("bad", "alt+6")]:
+                        from storage import SCHEMA
+                        path.write_text(json.dumps(dict(version=SCHEMA, profiles={name: dict(points=[], hotkey=key)})))
+                        dlg.load()
+                        checks.append(name in a.profile_store.load())
+            finally:
+                dlg.destroy()
+        with patch.object(ac, "notify") as sound:
+            self.root.after(160, inspect)
+            a._manage()
+            sound.assert_called_once_with(a.settings, "异常提示音")
+        self.assertEqual(checks, [True, False])
+        self.assertIn("new", a.profile_cb.cget("values"))
+
+    def test_license_reader(self):
+        from preferences_ui import show_license
+        seen = []
+        def inspect():
+            dlg = next(w for w in self.root.winfo_children() if isinstance(w, ac.tk.Toplevel) and "许可协议" in w.title())
+            try:
+                control = next(w for w in dlg.winfo_children()[0].winfo_children() if isinstance(w, ac.tk.Text))
+                seen.append(control.get("1.0", "end-1c"))
+            finally:
+                dlg.destroy()
+        self.root.after(130, inspect)
+        show_license(self.root)
+        self.assertEqual(seen, [(Path(ac.__file__).parent / "LICENSE").read_text(encoding="utf-8")])
+
+    def test_beside_mini_boundaries(self):
+        self.assertEqual(ac.win.clear_dialog((300, 300, 700, 380), (200, 280, 740, 680),
+                                             (0, 0, 1024, 680)), (300, 200))
+        area = (-1920, 0, 0, 1040)
+        for l, t in [(-1920, 0), (-420, 960), (-1420, 480), (-420, 0), (-1920, 960)]:
+            x, y = ac.win.beside((l,t,l+420,t+80), (540,400), area)
+            self.assertTrue(-1920 <= x <= -540 and 0 <= y <= 640)
+            self.assertTrue(x+540 <= l or x >= l+420 or y+400 <= t or y >= t+80)
 
     def test_hold_field_follows_single_and_multiple_actions(self):
         a = self.gui
@@ -747,7 +1312,7 @@ class TestUI(unittest.TestCase):
         self.assertIn("B", a.profiles)
         self.assertEqual(a.interval_var.get(), "0.3")
         self.assertEqual({k: a.settings[k] for k in values}, values)
-        self.assertTrue(a.shortcut.instate(["disabled"]))
+        self.assertEqual(a.shortcut.cget("text"), "不适用")
         self.assertFalse(a.runner.busy)
 
     def test_manual_snapshot_includes_pending_edits_and_settings(self):

@@ -6,21 +6,18 @@ from appearance import ICON
 
 
 class Tray:
-    def __init__(self, events, names):
+    def __init__(self, events):
         def send(action):
             def callback(icon, item):
                 events.put(("tray", action, 0))
             return callback
 
-        items = [pystray.MenuItem("显示主窗口", send("show"), default=True)]
-        if names:
-            menu = pystray.Menu(*(pystray.MenuItem(name, send("switch:" + name)) for name in names))
-            items.append(pystray.MenuItem("切换方案", menu))
+        items = [pystray.MenuItem("显示窗口", send("show"), default=True)]
         items.append(pystray.MenuItem("退出程序", send("quit")))
         with Image.open(ICON) as image:
             bitmap = image.copy()
         self.closed = False
-        self.icon = pystray.Icon("AutoClicker", bitmap, "连点器 · 已停止", pystray.Menu(*items))
+        self.icon = pystray.Icon("AutoClicker", bitmap, "连点器", pystray.Menu(*items))
         self.ready = False
 
         def setup(icon):
@@ -29,7 +26,7 @@ class Tray:
             if self.closed:
                 icon.stop()
             else:
-                events.put(("tray", self, 0))
+                events.put(("tray", "ready", 0))
 
         threading.Thread(target=self.icon.run, args=(setup,), daemon=True).start()
 

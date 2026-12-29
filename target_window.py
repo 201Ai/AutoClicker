@@ -127,7 +127,10 @@ class Target:
         return child
 
     def check_point(self, xy):
-        left, top = self.check_focus()
+        self.check_location(xy, require_focus=True)
+
+    def check_location(self, xy, *, require_focus=False):
+        left, top = self.check_focus() if require_focus else self.position()
         x, y = xy
         if not (left <= x < left + self.size[0] and top <= y < top + self.size[1]):
             raise Halt("点位超出目标窗口的内容区域")
@@ -203,7 +206,7 @@ def cursor_position():
     return cursor.x, cursor.y
 
 
-MOUSE_STOP_RADIUS_PX = 4
+MOUSE_STOP_RADIUS_PX = 8
 
 
 def moved_too_far(actual, expected):

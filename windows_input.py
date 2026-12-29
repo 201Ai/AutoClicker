@@ -74,11 +74,40 @@ def centered(bounds, size, area):
     return max(area[0], min(x, area[2]-width)), max(area[1], min(y, area[3]-height))
 
 
-def align_window(window, bounds):
+def beside(bounds, size, area):
+    """Prefer below, right, above, then left, on the owner's monitor."""
+    l, t, r, b = bounds
+    w, h = size
+    x, y = centered(bounds, size, area)
+    for gap in (10, 0):
+        for px, py in ((x, b+gap), (r+gap, y), (x, t-h-gap), (l-w-gap, y)):
+            if area[0] <= px and area[1] <= py and px+w <= area[2] and py+h <= area[3]:
+                return px, py
+    # A very small work area may not fit both windows. Minimize the overlap.
+    def overlap(pos):
+        px, py = pos
+        return max(0, min(px+w, r)-max(px, l)) * max(0, min(py+h, b)-max(py, t))
+    return min(((x, max(area[1], area[3]-h)), (max(area[0], area[2]-w), y),
+                (x, area[1]), (area[0], y)), key=overlap)
+
+
+def clear_dialog(owner, dialog, area):
+    """Shift the mini panel only if neither side had enough free space."""
+    l, t, r, b = owner
+    x, y, right, bottom = dialog
+    if r <= x or l >= right or b <= y or t >= bottom:
+        return None
+    w, h = r-l, b-t
+    options = [(l, y-h), (l, bottom), (x-w, t), (right, t)]
+    valid = [(a, c) for a, c in options if area[0] <= a <= area[2]-w and area[1] <= c <= area[3]-h]
+    return min(valid, key=lambda pos: abs(pos[0]-l) + abs(pos[1]-t), default=None)
+
+
+def align_window(window, bounds, position=centered):
     # Use actual outer dimensions after Windows has applied the destination DPI.
     left, top, right, bottom = frame_rect(window)
     area = work_area(bounds)
-    x, y = centered(bounds, (right-left, bottom-top), area)
+    x, y = position(bounds, (right-left, bottom-top), area)
     if (x, y) != (left, top):
         window.geometry(f"+{x}+{y}")
         window.update_idletasks()
@@ -142,6 +171,10 @@ def monitors():
     return tuple(sorted(result))
 
 
+def show_key(key):
+    return "+".join(k.strip().capitalize() for k in key.split("+"))
+
+
 def key_code(text):
     *mods, key = [s.strip() for s in text.lower().split("+")]
     if key not in VK or len(set(mods)) != len(mods) or not set(mods) <= MODS.keys():
@@ -200,7 +233,7 @@ class Hotkeys:
             if not user.RegisterHotKey(None, self.serial, MOD_NOREPEAT | mods, vk):
                 for ident in added.values():
                     user.UnregisterHotKey(None, ident)
-                return f"{key_name(code).upper()} 设置失败，请检查该热键是否被占用"
+                return f"{show_key(key_name(code))} 被占用或系统拒绝注册，请换键"
             added[code] = self.serial
         for code in self.bound.keys() - set(codes.values()):
             user.UnregisterHotKey(None, self.bound.pop(code))

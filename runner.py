@@ -112,7 +112,7 @@ class Runner:
         if self.event.is_set():
             raise Halt("已停止")
         if self.task.released and self.task.released():
-            raise Halt("已松开启停键")
+            raise Halt("已松开开始/停止快捷键")
         if self.task.deadline and time.time() >= self.task.deadline:
             raise Halt("已到今日停止时间")
         if self.task.duration and self.elapsed >= self.task.duration:

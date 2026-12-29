@@ -181,6 +181,9 @@ class WindowTests(Files):
     def setUp(self):
         super().setUp()
         self.addCleanup(self.collect_ui)
+        tray = patch.object(ac, "Tray")
+        tray.start()
+        self.addCleanup(tray.stop)
         self.root = ac.tk.Tk()
         self.root.attributes("-alpha", 0)
         self.addCleanup(self.cleanup)
@@ -197,6 +200,7 @@ class WindowTests(Files):
         if not self.app.closing:
             self.app.runner.stop()
             self.root.after_cancel(self.app.poll_id)
+            self.app.pin.close()
             self.root.destroy()
 
     def collect_ui(self):
@@ -273,9 +277,7 @@ class WindowTests(Files):
 
     def test_saved_keys_and_buttons(self):
         a = self.app
-        with patch.object(a, "_dialog", side_effect=["f9", "f10"]):
-            a._change_key("f2_hotkey")
-            a._change_key("f4_hotkey")
+        a.apply_preferences(dict(f2_hotkey="f9", f4_hotkey="f10"))
         data = a.settings_store.load()
         self.assertEqual((data["f2_hotkey"], data["f4_hotkey"]), ("f9", "f10"))
         a.click_type_var.set("right")

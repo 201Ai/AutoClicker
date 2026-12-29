@@ -72,13 +72,19 @@ def integer_slider(row, title, initial, low, high, suffix="%"):
     value = tk.IntVar(row, initial)
     number = ttk.Label(row, width=6, anchor="e")
     def update(raw):
-        value.set(round(float(raw)))
+        value.set(max(low, min(high, round(float(raw)))))
     def display(*_):
         number.config(text=f"{value.get()}{suffix}")
         if float(control.get()) != value.get():
             position.set(value.get())
     position = tk.DoubleVar(row, initial)
     control = ttk.Scale(row, from_=low, to=high, length=200, variable=position, command=update)
+    def step(delta):
+        if not control.instate(["disabled"]):
+            control.set(value.get() + delta)
+        return "break"
+    control.bind("<Left>", lambda _: step(-1))
+    control.bind("<Right>", lambda _: step(1))
     control.position = position
     control.pack(side="left", fill="x", expand=True)
     number.pack(side="left", padx=6)
@@ -88,7 +94,7 @@ def integer_slider(row, title, initial, low, high, suffix="%"):
     return value
 
 
-def show_dialog(dialog, parent, focus=None):
+def show_dialog(dialog, parent, focus=None, *, beside=False):
     """Position all app-owned dialogs against their visible owner."""
     previous = parent.grab_current()
     dialog.withdraw()
@@ -97,16 +103,43 @@ def show_dialog(dialog, parent, focus=None):
     add_hints(dialog)
     dialog.update_idletasks()
     bounds = win.frame_rect(parent)
+    area = win.work_area(bounds)
+    # Reduce list rows first, retaining built-in list scrolling and the action area.
+    def fit_lists(parent):
+        for child in parent.winfo_children():
+            if isinstance(child, (ttk.Treeview, tk.Text)):
+                while dialog.winfo_reqheight() > area[3]-area[1]-68 and int(child.cget("height")) > 2:
+                    child.configure(height=int(child.cget("height"))-1)
+                    dialog.update_idletasks()
+            elif isinstance(child, ttk.Frame):
+                fit_lists(child)
+    fit_lists(dialog)
     size = dialog.winfo_reqwidth(), dialog.winfo_reqheight()
-    x, y = win.centered(bounds, size, win.work_area(bounds))
+    dialog.minsize(*size)
+    position = win.beside if beside else win.centered
+    x, y = position(bounds, size, win.work_area(bounds))
     dialog.geometry(f"+{x}+{y}")
     dialog.deiconify()
     dialog.wait_visibility()
-    win.align_window(dialog, bounds)
+    win.align_window(dialog, bounds, position)
+    if dialog.resizable()[0]:
+        def minimum(event):
+            if event.widget is dialog and dialog.winfo_exists():
+                requested = dialog.winfo_reqwidth(), dialog.winfo_reqheight()
+                if dialog.minsize() != requested:
+                    dialog.minsize(*requested)
+        dialog.bind("<Configure>", minimum, add="+")
+    shift = win.clear_dialog(bounds, win.frame_rect(dialog), win.work_area(bounds)) if beside else None
+    if shift:
+        parent.move(*shift)
     dialog.attributes("-alpha", 1)
     dialog.grab_set()
     (focus or dialog).focus_set()
-    dialog.wait_window()
+    try:
+        dialog.wait_window()
+    finally:
+        if shift and parent.winfo_exists():
+            parent.move(*bounds[:2])
     if previous and previous.winfo_exists():
         previous.grab_set()
     if parent.winfo_viewable():
@@ -135,7 +168,6 @@ class NameDialog(Dialog):
         entry.pack(pady=4)
         entry.insert(0, self.initial)
         entry.selection_range(0, "end")
-        hint(entry, self.prompt)
         return entry
 
     def buttonbox(self):
@@ -159,26 +191,21 @@ def ask_name(title, prompt, *, parent, initialvalue=""):
 
 
 TIPS = {
-    "固定点位": "按方案中的点位顺序点击", "跟随鼠标": "在鼠标当前位置点击",
-    "新建方案": "创建一个空的固定点位方案", "保存备份": "立即备份所有方案和设置",
-    "备份管理": "导入、导出、恢复或清理备份", "编辑": "修改选中点位的参数",
-    "上移": "将选中点位向前移动", "下移": "将选中点位向后移动",
-    "删除": "删除选中的点位", "清空": "移除当前方案的所有点位",
-    "撤销": "撤销上一次点位修改", "标记设置": "调整屏幕标记的外观和显示内容",
-    "绑定窗口": "限制点击范围并在目标失焦时停止", "解除绑定": "取消当前模式的窗口限制",
-    "应用到选中点位": "更新所选点位的按键、次数和运行后暂停时间",
-    "兼容点击": "绑定窗口后通过系统输入点击", "左键": "使用鼠标左键", "右键": "使用鼠标右键",
-    "确定": "确认当前选择", "保存": "保存更改并关闭窗口", "取消": "放弃本次编辑并关闭",
-    "关闭": "返回主窗口", "清除": "取消当前方案热键", "全部关闭": "将所有提示音音量设为零",
-    "设置": "打开主题、启停方式与提示音设置", "展开": "在迷你窗当前位置展开主窗口",
-    "恢复所选备份": "用所选备份替换全部方案和设置", "清理旧备份": "清理超期或超量的自动备份",
-    "删除所选备份": "确认后删除所选备份文件", "3 秒后重新采集": "三秒后记录鼠标位置",
-    "设置分组": "批量指定分组，留空可取消分组", "重命名": "修改所选方案的名称",
-    "删除方案": "确认后删除所选方案及全部点位", "收藏": "收藏选中的方案", "取消收藏": "从收藏中移除所选方案",
-    "导入方案": "合并方案，点击保存后生效", "导出所选": "将所选方案写入 JSON 文件",
-    "导入备份": "添加一份手动备份，不更改当前配置", "导出备份": "将所选备份另存为 JSON 文件",
-    "切换": "按一次启动，再按一次停止", "按住": "按住单键运行，松开停止",
-    "跟随系统": "使用 Windows 应用主题", "深色": "使用深色界面", "浅色": "使用浅色界面",
+    "保存备份": "保存所有方案和设置",
+    "备份管理": "导入、导出、恢复或清理备份",
+    "撤销": "撤销上一次点位修改",
+    "绑定窗口": "限制点击范围，目标窗口失焦时停止",
+    "应用到选中点位": "更新所选点位的按键方式、次数和点击后暂停",
+    "清除热键": "立即移除所选方案的热键",
+    "恢复所选备份": "替换全部方案和设置",
+    "清理旧备份": "清理过期、超量或不完整的备份",
+    "设置分组": "可批量设置，留空取消分组",
+    "删除方案": "同时删除方案内的所有点位",
+    "导入方案": "同名方案可选择覆盖、保留两者或跳过",
+    "导出方案": "仅导出所选方案及方案热键",
+    "导入备份": "添加一份手动备份，不更改当前配置",
+    "导出备份": "将所选备份另存为 JSON 文件",
+    "切换": "按一次启动，再按一次停止",
 }
 
 
@@ -187,7 +214,7 @@ def add_hints(parent):
         if isinstance(widget, (ttk.Button, ttk.Checkbutton, ttk.Radiobutton)):
             label = widget.cget("text")
             if label in TIPS:
-                hint(widget, lambda w=widget: TIPS.get(w.cget("text"), ""))
+                hint(widget, TIPS[label])
             elif label.startswith("https://"):
                 hint(widget, "在浏览器中打开项目主页")
         elif isinstance(widget, (ttk.Frame, ttk.LabelFrame, ttk.Notebook)):
@@ -243,3 +270,67 @@ def hint(widget, text):
     widget.bind("<Enter>", enter, add="+")
     for event in ("<Leave>", "<ButtonPress>", "<KeyPress>", "<FocusOut>", "<Unmap>", "<Destroy>"):
         widget.bind(event, hide, add="+")
+
+def bind_row_drag(tree, begin, drop):
+    """Use the same row boundary for the guide and the final insertion."""
+    bar = tk.Frame(tree, bg="#2386ed", height=4)
+    source = None
+    start = 0
+
+    def reset(event=None):
+        nonlocal source
+        source = None
+        bar.place_forget()
+
+    def press(event):
+        nonlocal source, start
+        reset()
+        item = tree.identify_row(event.y)
+        if item and not event.state & 5:
+            source = begin(item)
+            start = event.y
+
+    def boundary(event):
+        if source is None or abs(event.y - start) < 6:
+            return None
+        item = tree.identify_row(event.y)
+        if not item:
+            children = tree.get_children()
+            if not children:
+                return None
+            visible = (name for name in (children if event.y < start else reversed(children)) if tree.bbox(name))
+            item = next(visible, None)
+            if item is None:
+                return None
+        box = tree.bbox(item)
+        if not box:
+            return None
+        _, y, _, h = box
+        after = event.y >= y + h / 2
+        return tree.index(item) + after, y + h * after
+
+    def motion(event):
+        if source is not None and (event.y < 0 or event.y >= tree.winfo_height()):
+            tree.yview_scroll(-1 if event.y < 0 else 1, "units")
+            tree.update_idletasks()
+        target = boundary(event)
+        if target is None:
+            bar.place_forget()
+            return
+        y = min(target[1] - 2, tree.winfo_height() - 4)
+        bar.place(x=2, y=max(0, y), relwidth=1, width=-4)
+        bar.lift()
+        return "break"
+
+    def release(event):
+        target, picked = boundary(event), source
+        reset()
+        if target is not None:
+            drop(picked, target[0])
+            return "break"
+
+    tree.bind("<ButtonPress-1>", press)
+    tree.bind("<B1-Motion>", motion)
+    tree.bind("<ButtonRelease-1>", release)
+    tree.bind("<Escape>", reset)
+    tree.bind("<Unmap>", reset)

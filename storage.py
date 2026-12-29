@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-VERSION = "1.3.3"
+VERSION = "1.3.13"
 SCHEMA = 3
 MAX_INTERVAL = 9999
 MAX_LOOP = 99999
@@ -18,20 +18,22 @@ AUTO_BACKUP_COUNT = 5
 AUTO_BACKUP_DAYS = 7
 COLORS = {"蓝色": "#1763cf", "橙色": "#d74308", "绿色": "#037758"}
 MIN_RADIUS, MAX_RADIUS = 15, 36
+MIN_OPACITY = 30
 MARKER_DEFAULTS = {"marker_color": "蓝色", "radius": 21, "marker_opacity": 100,
                    "arrows": True, "coords": True}
+KEY_LABELS = {"f2_hotkey": "采集点位", "f4_hotkey": "开始/停止", "panic_hotkey": "紧急停止"}
 DEFAULT_KEYS = {"f2_hotkey": "f2", "f4_hotkey": "f4", "panic_hotkey": "ctrl+alt+esc"}
 
 
 def parameters(interval, loops, button):
     if isinstance(interval, bool) or not isinstance(interval, (int, float)):
-        raise ValueError("运行后暂停时间须为数字，单位为秒")
+        raise ValueError("「点击后暂停」须填数字，单位为秒")
     if not 0.05 <= interval <= MAX_INTERVAL or not math.isfinite(interval):
-        raise ValueError("运行后暂停时间应在 0.05 至 9999 秒之间")
+        raise ValueError("「点击后暂停」须在 0.05 至 9999 秒之间")
     if type(loops) is not int or not 0 <= loops <= MAX_LOOP:
         raise ValueError("方案循环次数须为 0 至 99999 的整数")
-    if button not in ("left", "right"):
-        raise ValueError("鼠标按键无效")
+    if not isinstance(button, str) or button not in ACTIONS:
+        raise ValueError("按键方式无效")
     return dict(interval=interval, loop_count=loops, button=button)
 
 
@@ -63,7 +65,7 @@ def point(value, defaults=None):
         value = dict(x=value[0], y=value[1])
     if not isinstance(value, dict) or not all(type(value.get(k)) is int and
             -(2**31) <= value[k] < 2**31 for k in ("x", "y")):
-        raise ValueError("点位坐标应为整数")
+        raise ValueError("点位坐标须为 −2147483648 至 2147483647 的整数")
     p = dict({"interval": None, "button": "", "count": 1, "hold": .5}, **value)
     # Resolve legacy placeholders once, including when restoring old backups.
     if p["button"] == "":
@@ -71,7 +73,7 @@ def point(value, defaults=None):
     if p["interval"] is None:
         p["interval"] = defaults["interval"] if defaults else .5
     if not isinstance(p["button"], str) or p["button"] not in ACTIONS:
-        raise ValueError("无效的点位按键")
+        raise ValueError("点位按键方式无效")
     point_count(p["count"])
     parameters(p["interval"], 0, "left")
     parameters(p["hold"], 0, "left")
@@ -98,26 +100,51 @@ def limits(data):
     return {k: values[k] for k in ("delay", "duration", "max_clicks", "until", "origin")}
 
 
-SOUNDS = {"开始": 0, "停止": 0, "采集": 0, "完成": 0, "异常停止": 45}
+DEFAULT_SOUNDS = dict(normal=False, alert=True, volume=45, muted=False)
+
+
+def sound_settings(data):
+    if isinstance(data, dict):
+        # Migrate per-event volumes without making any active sound louder.
+        if set(data) == {"开始", "停止", "采集", "完成", "异常停止"}:
+            if all(type(v) is int and 0 <= v <= 100 for v in data.values()):
+                return dict(normal=any(data[k] for k in ("开始", "停止", "采集", "完成")),
+                            alert=bool(data["异常停止"]), muted=False,
+                            volume=min((v for v in data.values() if v), default=DEFAULT_SOUNDS["volume"]))
+        elif (data.keys() == DEFAULT_SOUNDS.keys()
+              and all(type(data[k]) is bool for k in ("normal", "alert", "muted"))
+              and type(data["volume"]) is int and 0 <= data["volume"] <= 100):
+            return data.copy()
+    raise ValueError("提示音设置无效，请检查开关和音量范围（0～100%）")
+
+
+def clamp_opacity(value):
+    if type(value) is not int:
+        raise ValueError("透明度须为整数百分比")
+    return max(MIN_OPACITY, min(100, value))
+
+
+def normalize_opacities(settings):
+    result = settings.copy()
+    for key in ("marker_opacity", "mini_opacity"):
+        if key in result:
+            result[key] = clamp_opacity(result[key])
+    return result
 
 
 def preferences(data):
     result = {}
     for key, choices in {"theme": ("跟随系统", "浅色", "深色"),
+                         "minimize": ("保留任务栏图标", "最小化到托盘"),
                          "view": ("高级", "简洁"), "trigger": ("切换", "按住")}.items():
         value = data.get(key, choices[0])
         if value not in choices:
-            raise ValueError("界面或启停方式无效")
+            raise ValueError("界面或触发方式无效")
         result[key] = value
     if result["trigger"] == "按住" and "+" in data.get("f4_hotkey", "f4"):
-        raise ValueError("按住模式仅支持单键，请先修改启停热键")
-    volume = data.get("sounds", SOUNDS)
+        raise ValueError("按住模式仅支持单键，请先修改开始/停止快捷键")
     opacity = data.get("mini_opacity", 95)
-    if (not isinstance(volume, dict) or set(volume) != set(SOUNDS)
-            or any(type(v) is not int or not 0 <= v <= 100 for v in volume.values())
-            or type(opacity) is not int or not 30 <= opacity <= 100):
-        raise ValueError("提示音音量或迷你窗透明度无效")
-    return dict(result, sounds=volume.copy(), mini_opacity=opacity)
+    return dict(result, sounds=sound_settings(data.get("sounds", DEFAULT_SOUNDS)), mini_opacity=opacity)
 
 
 def decode(kind, data):
@@ -129,6 +156,7 @@ def decode(kind, data):
             raise ValueError("不支持的配置版本")
         data = data[kind]
     if kind == "settings":
+        data = normalize_opacities(data)
         if data.get("mode", "fixed") not in ("fixed", "follow"):
             raise ValueError("点击模式无效")
         for key in (*DEFAULT_KEYS, "geo", "current_profile"):
@@ -137,14 +165,15 @@ def decode(kind, data):
         if type(data.get("topmost", True)) is not bool:
             raise ValueError("置顶设置格式错误")
         follow = data.get("follow", {})
+        if isinstance(follow, dict) and follow.get("button", "left") not in ("left", "right"):
+            raise ValueError("跟随鼠标仅支持左键或右键")
         if not isinstance(follow, dict) or type(follow.get("compat_click", False)) is not bool:
             raise ValueError("跟随鼠标的兼容点击设置无效")
         # Older versions stored intervals in seconds even when displaying milliseconds.
         markers = {k: data.get(k, v) for k, v in MARKER_DEFAULTS.items()}
-        color, radius, opacity = markers["marker_color"], markers["radius"], markers["marker_opacity"]
+        color, radius = markers["marker_color"], markers["radius"]
         if (not isinstance(color, str) or color not in COLORS
                 or type(radius) is not int or not MIN_RADIUS <= radius <= MAX_RADIUS
-                or type(opacity) is not int or not 0 <= opacity <= 100
                 or type(markers["arrows"]) is not bool or type(markers["coords"]) is not bool):
             raise ValueError("点位标记设置无效")
         return {**preferences(data), **{k: data.get(k, v) for k, v in DEFAULT_KEYS.items()},
@@ -271,9 +300,18 @@ class Backups:
 
     def import_backup(self, source, validate):
         payload = source.read_bytes()
-        data = self._parse(payload)
+        data, payload = self._parse(payload)
         validate(data["profiles"], data["settings"])
         return self._store(payload, data, "manual")
+
+    @staticmethod
+    def _normalized_payload(payload, doc):
+        # Preserve historical snapshots byte for byte unless an opacity needs correction.
+        settings = normalize_opacities(doc["settings"])
+        if settings == doc["settings"]:
+            return payload
+        doc["settings"] = settings
+        return json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8")
 
     def export_backup(self, path, destination):
         dest = destination.resolve()
@@ -283,7 +321,7 @@ class Backups:
                 dest == (self.directory.parent / name).resolve() for name in ("profiles.json", "settings.json")):
             raise ValueError("请在当前配置和备份目录以外选择文件")
         payload = self._payload(path)
-        self._parse(payload)
+        _, payload = self._parse(payload)
         atomic_write(dest, payload)
 
     def _payload(self, path):
@@ -292,7 +330,8 @@ class Backups:
         return path.read_bytes()
 
     def read(self, path):
-        return self._parse(self._payload(path))
+        data, _ = self._parse(self._payload(path))
+        return data
 
     def _parse(self, payload):
         try:
@@ -308,7 +347,8 @@ class Backups:
         self._check_contents(doc)
         if type(doc.get("version")) is not int or doc["version"] != SCHEMA:
             raise ValueError("不支持的备份版本")
-        return {key: decode(key, doc) for key in ("profiles", "settings")}
+        data = {key: decode(key, doc) for key in ("profiles", "settings")}
+        return data, self._normalized_payload(payload, doc)
 
     @staticmethod
     def _check_contents(data):
@@ -366,6 +406,8 @@ class Store:
         return data
 
     def encode(self, data):
+        if self.kind == "settings" and isinstance(data, dict):
+            data = normalize_opacities(data)
         payload = json.dumps({"version": SCHEMA, self.kind: data}, ensure_ascii=False,
                              allow_nan=False, indent=2).encode("utf-8")
         self.parse(payload)

@@ -2,7 +2,7 @@
 import tkinter as tk
 from tkinter import ttk
 import windows_input as win
-from appearance import hint, add_hints
+from appearance import hint
 
 
 class Mini(tk.Toplevel):
@@ -11,6 +11,7 @@ class Mini(tk.Toplevel):
         self.app = app
         self.withdraw()
         self.overrideredirect(True)
+        self.resizable(False, False)
         self.attributes("-topmost", True, "-alpha", app.settings["mini_opacity"] / 100)
         frame = ttk.Frame(self, padding=7, borderwidth=1, relief="solid")
         frame.pack()
@@ -24,9 +25,7 @@ class Mini(tk.Toplevel):
         self.settings_btn = ttk.Button(frame, text="设置", width=6, command=app._preferences)
         self.settings_btn.pack(side="left", padx=4)
         ttk.Button(frame, text="展开", width=6, command=app._expand).pack(side="right")
-        add_hints(frame)
-        hint(self.toggle, lambda: "停止当前任务" if app.runner.busy else "启动当前方案")
-        hint(self.caption, "拖动移动迷你窗")
+        hint(self.caption, "拖动移动迷你窗，采集请展开并切换到高级模式")
         self.refresh()
         self.update_idletasks()
         bounds = win.frame_rect(app.root)

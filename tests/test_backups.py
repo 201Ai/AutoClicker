@@ -23,6 +23,21 @@ class BackupTests(unittest.TestCase):
         self.stores["profiles"].save(self.profiles)
         self.stores["settings"].save(self.settings)
 
+    def test_opacity_clamp_on_disk_and_backup_exchange(self):
+        store = self.stores["settings"]
+        store.save(dict(self.settings, marker_opacity=0, mini_opacity=120))
+        path = self.manager.save(self.profiles, self.settings)
+        doc = json.loads(path.read_bytes())
+        doc["settings"].update(marker_opacity=0, mini_opacity=120)
+        path.write_text(json.dumps(doc))
+        imported = self.manager.import_backup(path, lambda *_: None)
+        exported = self.folder / "out.json"
+        self.manager.export_backup(path, exported)
+        for item in (store.path, imported, exported):
+            settings = json.loads(item.read_bytes())["settings"]
+            self.assertEqual((settings["marker_opacity"], settings["mini_opacity"]), (30, 100))
+        self.assertEqual(json.loads(path.read_bytes()), doc)
+
     def test_snapshot_roundtrip_and_recovery(self):
         f = self.manager.save(self.profiles, self.settings, manual=True)
         self.profiles["A"]["loop_count"] = 88
@@ -75,7 +90,7 @@ class BackupTests(unittest.TestCase):
 
     def test_same_payload_and_restore_for_both_kinds(self):
         self.profiles["B"] = dict(points=[], hotkey="alt+1", duration=33)
-        self.settings.update(mode="follow", current_profile="B", marker_opacity=0, topmost=False,
+        self.settings.update(mode="follow", current_profile="B", marker_opacity=30, topmost=False,
                              marker_color="绿色", radius=36, arrows=False, coords=False)
         self.settings["follow"]["max_clicks"] = 22
         auto = self.manager.save(self.profiles, self.settings)

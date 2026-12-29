@@ -1,3 +1,22 @@
+# AutoClicker v1.3.13
+
+发布日期为 2026 年 12 月 29 日。本次汇总 v1.3.4 至 v1.3.13，历史阶段版通过版本索引和标签追溯。部分阶段版仅留有运行备份，采用归档标签记录校验和，集中发布通过回归验证的最新版。
+
+- 整理快捷键、方案管理、方案排序、迷你窗和常驻托盘。
+- 更新提示音、透明度和备份交互，改进重新采集和点位参数编辑。
+- 稳定高级与简洁模式切换时的点位表尺寸。
+- 配置沿用现有格式。最小化默认保留任务栏图标。当前包附非商业许可协议 1.1，既有版本的授权按原条款处理。
+
+将 ZIP 完整解压后运行 AutoClicker.exe，保留同目录的 _internal。默认 F2 采集、F4 开始或停止，Ctrl+Alt+Esc 紧急停止。升级前可通过应用保存备份。
+
+构建环境为 Windows x64，使用 Python、Tkinter 和 PyInstaller。安装 requirements-dev.txt 后执行以下命令。
+
+    python -m PyInstaller --windowed --onedir --name AutoClicker --icon AutoClicker.ico --add-data "AutoClicker.ico;." --add-data "LICENSE;." --hidden-import pystray._win32 auto_clicker.py
+
+已知限制包括特殊应用可能忽略定向点击，以及部分混合 DPI 和跨显示器组合尚未覆盖。逐版记录见版本索引与 CHANGELOG。
+
+---
+
 # AutoClicker v1.3.3 · 界面升级与备份管理
 
 2026-12-29 · Windows x64 · [下载便携版](https://github.com/201Ai/AutoClicker/releases/download/v1.3.3/AutoClicker-v1.3.3-windows-x64.zip) · [SHA-256](https://github.com/201Ai/AutoClicker/releases/download/v1.3.3/SHA256SUMS.txt)
@@ -48,7 +67,7 @@ python -m PyInstaller --windowed --onedir --name AutoClicker --icon AutoClicker.
 | v1.2.3 | 点位独立保存具体参数，移除复制和粘贴。点位参数、启动倒计时、停止条件移至主界面。固定模式加入 4 像素移鼠阈值。 |
 | v1.2.4 | 独立保存各点位点击次数，主界面单列方案循环次数。标题栏加入可记忆状态的置顶图钉，统一界面术语。 |
 | v1.2.5 | 标记透明度、半径、颜色、箭头和坐标可配置。今日停止时间加入格式提示。跟随模式锁定方案循环次数为 0、点位点击次数为 1。 |
-| v1.2.6 | 移除定位、执行选中点位和测试一轮。将间隔改称运行后暂停时间。绑定跟随增加内容区域校验和越界保护。 |
+| v1.2.6 | 移除定位、执行选中点位和测试一轮。明确间隔在点击后生效。绑定跟随增加内容区域校验和越界保护。 |
 
 v1.2.3 至 v1.2.5 保留了本地构建，但没有各自的 Git 提交或标签可关联。为使下载包能追溯到对应源码，统一发布 v1.2.6。
 
