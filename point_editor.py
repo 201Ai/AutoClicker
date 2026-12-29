@@ -2,7 +2,8 @@
 import ctypes as c
 import math
 import tkinter as tk
-from tkinter import ttk, simpledialog, messagebox
+from tkinter import ttk, messagebox
+from appearance import Dialog, hint, integer_slider
 from decimal import Decimal, InvalidOperation
 
 import windows_input as win
@@ -34,7 +35,7 @@ def reorder(rows, selected, before):
     return rest, list(range(dest, dest + len(picked)))
 
 
-class Form(simpledialog.Dialog):
+class Form(Dialog):
     def field(self, title, value, choices=None, spin=False):
         row = ttk.Frame(self.panel)
         row.pack(fill="x", pady=4)
@@ -47,6 +48,7 @@ class Form(simpledialog.Dialog):
         else:
             widget = ttk.Entry(row, textvariable=var)
         widget.pack(side="left", fill="x", expand=True)
+        hint(widget, f"设置{title}" if not choices else f"选择{title}")
         self.inputs[str(var)] = widget
         return var
 
@@ -176,8 +178,10 @@ class MarkerForm(Form):
             image = tk.PhotoImage(master=self, width=side, height=side)
             image.put(hex_color, to=(0, 0, side, side))
             self.swatches.append(image)
-            ttk.Radiobutton(colors, text=name, image=image, compound="left", variable=color,
-                            value=name).pack(side="left", padx=(0, 16))
+            choice = ttk.Radiobutton(colors, text=name, image=image, compound="left", variable=color,
+                            value=name)
+            choice.pack(side="left", padx=(0, 16))
+            hint(choice, f"将标记改为{name}")
 
         self._slider("透明度", "marker_opacity", 0, 100, "%")
         self._slider("半径（像素）", "radius", MIN_RADIUS, MAX_RADIUS, "")
@@ -186,7 +190,9 @@ class MarkerForm(Form):
             var = tk.BooleanVar(self, self.settings[key])
             self.variables[key] = var
             for text, state in (("显示", True), ("隐藏", False)):
-                ttk.Radiobutton(row, text=text, variable=var, value=state).pack(side="left", padx=(0, 24))
+                choice = ttk.Radiobutton(row, text=text, variable=var, value=state)
+                choice.pack(side="left", padx=(0, 24))
+                hint(choice, text + label)
         for var in self.variables.values():
             var.trace_add("write", self._changed)
 
@@ -198,16 +204,7 @@ class MarkerForm(Form):
 
     def _slider(self, label, key, low, high, suffix):
         row = self._row(label)
-        var = tk.IntVar(self, self.settings[key])
-        self.variables[key] = var
-        value = ttk.Label(row, width=5, anchor="e")
-        value.pack(side="right")
-        tk.Scale(row, from_=low, to=high, resolution=1, orient="horizontal", showvalue=False,
-                 variable=var, highlightthickness=0, borderwidth=0).pack(fill="x", expand=True)
-        def refresh(*_):
-            value.config(text=f"{var.get()}{suffix}")
-        refresh()
-        var.trace_add("write", refresh)
+        self.variables[key] = integer_slider(row, label, self.settings[key], low, high, suffix)
 
     def values(self):
         return {k: var.get() for k, var in self.variables.items()}

@@ -1,3 +1,40 @@
+# AutoClicker v1.3.3 · 界面升级与备份管理
+
+2026-12-29 · Windows x64 · [下载便携版](https://github.com/201Ai/AutoClicker/releases/download/v1.3.3/AutoClicker-v1.3.3-windows-x64.zip) · [SHA-256](https://github.com/201Ai/AutoClicker/releases/download/v1.3.3/SHA256SUMS.txt)
+
+## 本次汇总发布的版本范围
+
+基线为 v1.2.6（5f0afc3）。v1.3.0 至 v1.3.3 在同一工作区连续开发，前三个阶段没有独立的 Git 提交或标签，无法从版本库逐版复现构建。因此仅为最终验证的 v1.3.3 创建标签和发布包。
+
+- v1.3.0 增加主题、简洁视图、迷你窗、托盘、按住运行、提示音及方案分组、搜索和收藏。
+- v1.3.1 精简简洁视图，调整窗口居中，修复分数缩放下部分定向点击被误拦截的问题。
+- v1.3.2 为绑定窗口的跟随鼠标模式增加可选的兼容点击，默认关闭。
+- v1.3.3 从迷你窗当前位置展开，统一滑动条和悬停提示，调整方案管理与备份导入导出。
+
+## 升级与操作变化
+
+先在旧版保存备份并退出。完整解压到新的可写目录，保留 _internal，双击 AutoClicker.exe。可在「备份管理」导入旧版完整备份，选中后确认恢复会替换所有方案与设置。导入本身不覆盖配置。
+
+移除一键导出全部方案，改用 Ctrl 或 Shift 多选后「导出所选」。重命名和删除移入方案管理。要迁移当前完整配置，先「保存备份」，再到「备份管理」导出对应记录。
+
+F2 采集点位，F4 启停，Ctrl + Alt + Esc 紧急停止。最小化会停止并进入托盘，还原后需手动启动。按住运行只支持单键。
+
+## 构建与验证
+
+Windows 11 x64 Insider Preview、CPython 3.12.14、PyInstaller 6.22.3。在仓库根目录使用独立 Python 环境运行以下命令。79 项测试通过。
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python -B -m unittest discover -s tests -v
+python -m PyInstaller --windowed --onedir --name AutoClicker --icon AutoClicker.ico --add-data "AutoClicker.ico;." --hidden-import pystray._win32 auto_clicker.py
+```
+
+## 已知限制
+
+部分应用会忽略定向点击。仅在需要时尝试兼容点击，系统输入仍可能受权限和目标应用限制。文件选择框的自动化测试使用模拟路径，未覆盖所有显示器和缩放组合。
+
+---
+
 # AutoClicker v1.2.6
 
 发布日期为 2026 年 12 月 28 日。[Windows x64 便携版](https://github.com/201Ai/AutoClicker/releases/download/v1.2.6/AutoClicker-v1.2.6-windows-x64.zip) · [SHA-256](https://github.com/201Ai/AutoClicker/releases/download/v1.2.6/SHA256SUMS.txt)

@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-VERSION = "1.2.6"
+VERSION = "1.3.3"
 SCHEMA = 3
 MAX_INTERVAL = 9999
 MAX_LOOP = 99999
@@ -98,6 +98,28 @@ def limits(data):
     return {k: values[k] for k in ("delay", "duration", "max_clicks", "until", "origin")}
 
 
+SOUNDS = {"开始": 0, "停止": 0, "采集": 0, "完成": 0, "异常停止": 45}
+
+
+def preferences(data):
+    result = {}
+    for key, choices in {"theme": ("跟随系统", "浅色", "深色"),
+                         "view": ("高级", "简洁"), "trigger": ("切换", "按住")}.items():
+        value = data.get(key, choices[0])
+        if value not in choices:
+            raise ValueError("界面或启停方式无效")
+        result[key] = value
+    if result["trigger"] == "按住" and "+" in data.get("f4_hotkey", "f4"):
+        raise ValueError("按住模式仅支持单键，请先修改启停热键")
+    volume = data.get("sounds", SOUNDS)
+    opacity = data.get("mini_opacity", 95)
+    if (not isinstance(volume, dict) or set(volume) != set(SOUNDS)
+            or any(type(v) is not int or not 0 <= v <= 100 for v in volume.values())
+            or type(opacity) is not int or not 30 <= opacity <= 100):
+        raise ValueError("提示音音量或迷你窗透明度无效")
+    return dict(result, sounds=volume.copy(), mini_opacity=opacity)
+
+
 def decode(kind, data):
     if not isinstance(data, dict):
         raise ValueError("配置文件格式错误")
@@ -115,6 +137,8 @@ def decode(kind, data):
         if type(data.get("topmost", True)) is not bool:
             raise ValueError("置顶设置格式错误")
         follow = data.get("follow", {})
+        if not isinstance(follow, dict) or type(follow.get("compat_click", False)) is not bool:
+            raise ValueError("跟随鼠标的兼容点击设置无效")
         # Older versions stored intervals in seconds even when displaying milliseconds.
         markers = {k: data.get(k, v) for k, v in MARKER_DEFAULTS.items()}
         color, radius, opacity = markers["marker_color"], markers["radius"], markers["marker_opacity"]
@@ -123,10 +147,11 @@ def decode(kind, data):
                 or type(opacity) is not int or not 0 <= opacity <= 100
                 or type(markers["arrows"]) is not bool or type(markers["coords"]) is not bool):
             raise ValueError("点位标记设置无效")
-        return {**{k: data.get(k, v) for k, v in DEFAULT_KEYS.items()},
+        return {**preferences(data), **{k: data.get(k, v) for k, v in DEFAULT_KEYS.items()},
                 "geo": data.get("geo", ""), "current_profile": data.get("current_profile", ""),
                 "mode": data.get("mode", "fixed"), "topmost": data.get("topmost", True), **markers,
-                "follow": {**options(follow), **limits(follow), "loop_count": 0}}
+                "follow": {**options(follow), **limits(follow), "loop_count": 0,
+                           "compat_click": follow.get("compat_click", False)}}
     result = {}
     for name, profile in data.items():
         if not name.strip() or not isinstance(profile, dict):
@@ -136,7 +161,10 @@ def decode(kind, data):
             raise ValueError("点位列表格式错误")
         if not isinstance(profile.get("hotkey", ""), str):
             raise ValueError("方案热键格式错误")
-        meta = {k: profile[k] for k in ("hotkey", "layout") if k in profile}
+        if (not isinstance(profile.get("group", ""), str) or type(profile.get("favorite", False)) is not bool
+                or type(profile.get("used", 0)) is not int or profile.get("used", 0) < 0):
+            raise ValueError("方案分组、收藏或使用记录无效")
+        meta = {k: profile[k] for k in ("hotkey", "layout", "group", "favorite", "used") if k in profile}
         defaults = options(profile)
         result[name] = {**meta, **defaults, **limits(profile),
                         "point_count": point_count(profile.get("point_count", 1)),
@@ -224,33 +252,61 @@ class Backups:
         data = {key: decode(key, doc) for key in ("profiles", "settings")}
         payload = json.dumps({"version": SCHEMA, **data}, ensure_ascii=False,
                              allow_nan=False, indent=2).encode("utf-8")
+        path = self._store(payload, data, "manual" if manual else "auto")
+        self.last_backup = time.monotonic()
+        self.clean()
+        return path
+
+    def _store(self, payload, data, kind):
         self.directory.mkdir(exist_ok=True)
         if not self._safe_directory():
             raise ValueError("备份目录不能是链接")
-        kind = "manual" if manual else "auto"
         path = self.directory / f"{kind}-{time.time_ns()}.json"
         if os.path.lexists(path):
             raise FileExistsError("备份文件已存在")
         atomic_write(path, payload)
         if self.read(path) != data:
             raise ValueError("备份校验失败")
-        self.last_backup = time.monotonic()
-        self.clean()
         return path
 
-    def read(self, path):
+    def import_backup(self, source, validate):
+        payload = source.read_bytes()
+        data = self._parse(payload)
+        validate(data["profiles"], data["settings"])
+        return self._store(payload, data, "manual")
+
+    def export_backup(self, path, destination):
+        dest = destination.resolve()
+        if dest.suffix.lower() != ".json":
+            raise ValueError("请保存为 JSON 文件")
+        if dest.is_relative_to(self.directory.resolve()) or any(
+                dest == (self.directory.parent / name).resolve() for name in ("profiles.json", "settings.json")):
+            raise ValueError("请在当前配置和备份目录以外选择文件")
+        payload = self._payload(path)
+        self._parse(payload)
+        atomic_write(dest, payload)
+
+    def _payload(self, path):
         if not self._safe(path):
             raise ValueError("备份不存在或路径无效")
+        return path.read_bytes()
+
+    def read(self, path):
+        return self._parse(self._payload(path))
+
+    def _parse(self, payload):
         try:
-            doc = json.loads(path.read_bytes().decode("utf-8-sig"))
+            doc = json.loads(payload.decode("utf-8-sig"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise IncompleteBackup("备份损坏") from exc
         if not isinstance(doc, dict):
             raise IncompleteBackup("备份不完整")
         if type(doc.get("version")) is int and doc["version"] > SCHEMA:
             raise ValueError("不支持的备份版本")
+        if "profiles" in doc and "settings" not in doc:
+            raise IncompleteBackup("这是方案文件，请在「方案管理」中导入")
         self._check_contents(doc)
-        if doc.get("version") != SCHEMA:
+        if type(doc.get("version")) is not int or doc["version"] != SCHEMA:
             raise ValueError("不支持的备份版本")
         return {key: decode(key, doc) for key in ("profiles", "settings")}
 

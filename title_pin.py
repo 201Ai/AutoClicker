@@ -151,6 +151,12 @@ class TitlePin:
         self._dismiss()
         self.paint()
 
+    def close(self):
+        self._dismiss()
+        if self.position_timer is not None:
+            self.root.after_cancel(self.position_timer)
+            self.position_timer = None
+
     def _hide(self, event):
         if event.widget is self.root:
             self._dismiss()

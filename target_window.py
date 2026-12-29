@@ -13,6 +13,41 @@ user.GetAncestor.argtypes = [w.HWND, w.UINT]
 user.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 
 
+class MouseInput(c.Structure):
+    _fields_ = [("dx", w.LONG), ("dy", w.LONG), ("data", w.DWORD), ("flags", w.DWORD),
+                ("time", w.DWORD), ("extra", c.c_size_t)]
+
+
+class Input(c.Structure):
+    # MOUSEINPUT is the largest member of the Windows INPUT union.
+    _fields_ = [("type", w.DWORD), ("mouse", MouseInput)]
+
+
+class GuiThreadInfo(c.Structure):
+    _fields_ = [("size", w.DWORD), ("flags", w.DWORD), ("active", w.HWND),
+                ("focus", w.HWND), ("capture", w.HWND), ("menu", w.HWND),
+                ("move", w.HWND), ("caret", w.HWND), ("rect", w.RECT)]
+
+
+user.SendInput.argtypes = [w.UINT, c.POINTER(Input), c.c_int]
+user.SendInput.restype = w.UINT
+
+
+def send_mouse_pair(button):
+    down, up = {"left": (0x02, 0x04), "right": (0x08, 0x10)}[button]
+    events = (Input * 2)()
+    events[0].mouse.flags = down
+    events[1].mouse.flags = up
+    sent = user.SendInput(2, events, c.sizeof(Input))
+    if sent == 1:
+        # Only release a partially injected press. Never repeat a click.
+        if not user.SendInput(1, c.byref(events[1]), c.sizeof(Input)):
+            raise Halt("兼容点击未能释放鼠标，请手动按下并松开鼠标键")
+        raise Halt("兼容点击发送不完整，已释放鼠标")
+    if sent != 2:
+        raise Halt("系统未接受兼容点击，请检查目标窗口权限")
+
+
 def pid(hwnd):
     value = w.DWORD()
     user.GetWindowThreadProcessId(w.HWND(hwnd), c.byref(value))
@@ -114,10 +149,13 @@ class Target:
             return None
         return self._hit_window(xy), xy
 
-    def click_client(self, hit, button):
-        """Address only the verified foreground control, never the global pointer."""
+    def click_client(self, hit, button, *, compat=False):
+        """Validate the same live target for both delivery methods."""
         child, xy = hit
         hwnd = w.HWND(child)
+        origin = w.POINT()
+        if not user.ClientToScreen(hwnd, c.byref(origin)):
+            raise Halt("无法读取控件原点")
         local = w.POINT(*xy)
         rect = w.RECT()
         if not user.ScreenToClient(hwnd, c.byref(local)) or not user.GetClientRect(hwnd, c.byref(rect)):
@@ -126,16 +164,35 @@ class Target:
             raise Halt("鼠标位于控件的非内容区域")
         if not user.IsWindowEnabled(hwnd):
             raise Halt("鼠标所在控件已禁用")
-        # Re-sample after resolving the client coordinates. Discard stale samples.
+        if compat:
+            info = GuiThreadInfo()
+            info.size = c.sizeof(info)
+            if not user.GetGUIThreadInfo(0, c.byref(info)) or info.active != self.hwnd:
+                raise Halt("无法确认兼容点击的前台窗口")
+            if info.capture or info.menu or info.move:
+                raise Halt("窗口正在捕获鼠标、显示菜单或移动，兼容点击已停止")
+            if any(user.GetAsyncKeyState(vk) & 0x8000 for vk in (1, 2, 4, 5, 6, 16, 17, 18, 91, 92)):
+                raise Halt("检测到鼠标键或修饰键按下，兼容点击已停止")
+        # Windows scales posted mouse coordinates for the receiving window.
+        # A physical pixel can round-trip to its neighbour at fractional DPI.
+        # Check origin and pointer separately to avoid discarding valid clicks.
         if self.follow_hit() != hit:
             return False
-        screen = w.POINT(local.x, local.y)
-        if not user.ClientToScreen(hwnd, c.byref(screen)) or (screen.x, screen.y) != xy:
+        current = w.POINT()
+        if not user.ClientToScreen(hwnd, c.byref(current)) or (current.x, current.y) != (origin.x, origin.y):
             return False
+        if compat:
+            if cursor_position() != xy:
+                return False
+            send_mouse_pair(button)
+            return True
         down, up, key = {"left": (0x0201, 0x0202, 1), "right": (0x0204, 0x0205, 2)}[button]
         pos = local.x | (local.y << 16)
-        if not user.PostMessageW(hwnd, down, key, pos) or not user.PostMessageW(hwnd, up, 0, pos):
-            raise Halt("绑定窗口未接受点击，请检查窗口权限")
+        for message, flags in ((down, key), (up, 0)):
+            if not user.PostMessageW(hwnd, message, flags, pos):
+                if c.get_last_error() == 5:
+                    raise Halt("绑定窗口拒绝点击，请检查两个程序的权限是否一致")
+                raise Halt("发送点击失败，请检查绑定窗口是否仍可用")
         return True
 
 

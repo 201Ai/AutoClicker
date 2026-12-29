@@ -113,6 +113,14 @@ class TestTasks(unittest.TestCase):
         self.assertIn("失焦", self.finish())
         self.assertFalse(self.clicks)
 
+    def test_release_before_first_click_and_during_delay(self):
+        self.start(released=lambda: True)
+        self.assertIn("已松开", self.finish())
+        self.assertEqual(self.clicks, [])
+        self.start(released=lambda: bool(self.clicks))
+        self.assertIn("已松开", self.finish())
+        self.assertEqual(len(self.clicks), 1)
+
     def test_duration(self):
         self.start((Step((5, 5), 20, "right"),), duration=.1)
         self.assertIn("运行时间", self.finish())
@@ -168,7 +176,7 @@ class TestTasks(unittest.TestCase):
         with patch.object(ac.win, "user") as user, patch.object(ac, "pyautogui") as mouse:
             user.GetAsyncKeyState.return_value = 0
             mouse.FailSafeException = RuntimeError
-            token = Mock(hold=.25)
+            token = Mock(hold=.25, excluded_window=None)
             token.is_set.return_value = False
             token.wait.side_effect = Halt("停止")
             with self.assertRaises(Halt):
@@ -192,6 +200,56 @@ class TestTarget(unittest.TestCase):
             user.GetForegroundWindow.return_value = 35
             with self.assertRaisesRegex(Halt, "失焦"):
                 follow()
+
+    def test_compat_delivery_and_partial_failure(self):
+        with patch.object(tw, "user") as user:
+            def send(n, events, size):
+                self.assertEqual(n, 2)
+                self.assertEqual(size, 40 if tw.c.sizeof(tw.c.c_void_p) == 8 else 28)
+                self.assertEqual([e.mouse.flags for e in events], [8, 16])
+                return n
+            user.SendInput.side_effect = send
+            tw.send_mouse_pair("right")
+            user.SendInput.reset_mock()
+            user.SendInput.side_effect = [1, 1]
+            with self.assertRaisesRegex(Halt, "已释放"):
+                tw.send_mouse_pair("left")
+            self.assertEqual([c.args[0] for c in user.SendInput.call_args_list], [2, 1])
+            user.SendInput.side_effect = [0]
+            with self.assertRaisesRegex(Halt, "系统未接受"):
+                tw.send_mouse_pair("left")
+            user.PostMessageW.assert_not_called()
+
+    def test_compat_guard_rechecks_before_input(self):
+        target = object.__new__(tw.Target)
+        target.hwnd = 11
+        hit = (12, (55, 50))
+        def gui(_, info):
+            info._obj.active = 11
+            return True
+        def bounds(_, rect):
+            rect._obj.right = rect._obj.bottom = 100
+            return True
+        with patch.object(tw, "user") as user, patch.object(tw, "cursor_position", return_value=hit[1]):
+            user.GetClientRect.side_effect = bounds
+            user.GetGUIThreadInfo.side_effect = gui
+            user.GetAsyncKeyState.return_value = 0
+            user.SendInput.return_value = 2
+            target.follow_hit = Mock(return_value=None)
+            self.assertFalse(target.click_client(hit, "left", compat=True))
+            user.SendInput.assert_not_called()
+            target.follow_hit.return_value = hit
+            user.GetAsyncKeyState.return_value = 32768
+            with self.assertRaises(Halt):
+                target.click_client(hit, "left", compat=True)
+            user.SendInput.assert_not_called()
+            user.GetAsyncKeyState.return_value = 0
+            self.assertTrue(target.click_client(hit, "left", compat=True))
+            user.SendInput.assert_called_once()
+            user.PostMessageW.assert_not_called()
+            self.assertTrue(target.click_client(hit, "left"))
+            self.assertEqual(user.PostMessageW.call_count, 2)
+            user.SendInput.assert_called_once()
 
     def test_follow_bounds_and_obstruction(self):
         with patch.object(tw, "pid", return_value=10), patch.object(tw, "user") as user, \
@@ -267,10 +325,118 @@ class TestUI(unittest.TestCase):
         self.gui = self.app = self.root = self.keys = self.click = None
         gc.collect()
 
+    def test_compact_preserves_rules_and_layout(self):
+        a = self.gui
+        a.rule_vars["max_clicks"].set("9")
+        before = a.content.pack_slaves()
+        a._view()
+        self.root.update()
+        self.assertIn("累计点击 9", a.digest.cget("text"))
+        self.assertFalse(a.interval_spin.winfo_ismapped())
+        a._view()
+        self.root.update()
+        self.assertEqual(before, a.content.pack_slaves())
+        self.assertEqual(a.rule_vars["max_clicks"].get(), "9")
+
+    def test_compact_switch_back_fits_controls(self):
+        a = self.gui
+        a.mode_follow_rb.invoke()
+        a._view()
+        self.root.update()
+        self.assertFalse(a.profile_cb.winfo_ismapped())
+        a.mode_fixed_rb.invoke()
+        self.root.update()
+        self.assertTrue(a.profile_cb.winfo_ismapped())
+        self.assertLessEqual(a.compact_hint.winfo_rooty() + a.compact_hint.winfo_height(),
+                             self.root.winfo_rooty() + self.root.winfo_height())
+        self.assertFalse(a.point_tools.winfo_ismapped())
+
+    def test_centering_on_negative_monitor(self):
+        area = (-2560, 0, 0, 1380)
+        self.assertEqual(ac.win.centered((-1800, 100, -1000, 700), (400, 80), area), (-1600, 360))
+        self.assertEqual(ac.win.centered((-260, 1300, 0, 1380), (500, 420), area), (-500, 960))
+
+    def test_mini_can_run_and_expand(self):
+        a = self.gui
+        bounds = ac.win.frame_rect(self.root)
+        a._collapse()
+        self.root.update()
+        self.assertTrue(a.mini.winfo_viewable())
+        left, top, right, bottom = ac.win.frame_rect(a.mini)
+        expected = ac.win.centered(bounds, (right-left, bottom-top), ac.win.work_area(bounds))
+        self.assertEqual((left, top), expected)
+        self.assertFalse(a.minimized)
+        a.mini.move(left+120, top+45)
+        moved = ac.win.frame_rect(a.mini)
+        a._toggle()
+        self.assertTrue(a.runner.busy)
+        a._toggle()
+        a._expand()
+        self.root.update()
+        self.assertIsNone(a.mini)
+        left, top, right, bottom = ac.win.frame_rect(self.root)
+        expected = ac.win.centered(moved, (right-left, bottom-top), ac.win.work_area(moved))
+        self.assertEqual((left, top), expected)
+
+    def test_manager_immediate_favorite_and_delete(self):
+        a = self.gui
+        results = []
+        def inspect():
+            dialog = next(w for w in self.root.winfo_children() if isinstance(w, ac.Manager))
+            try:
+                dialog.favorite_btn.invoke()
+                results.append(dialog.favorite_btn.cget("text"))
+                results.append(a.profile_store.load()["A"]["favorite"])
+                dialog.tree.selection_set(["A", "B"])
+                dialog.selection_changed()
+                results.append(dialog.favorite_btn.cget("text"))
+                dialog.favorite_btn.invoke()
+                results.append(all(p["favorite"] for p in a.profile_store.load().values()))
+                dialog.tree.selection_set("A")
+                dialog.selection_changed()
+                with patch("profiles_ui.messagebox.askyesno", side_effect=[False, True]):
+                    dialog.delete_btn.invoke()
+                    results.append("A" in dialog.profiles)
+                    dialog.delete_btn.invoke()
+            finally:
+                dialog.destroy()
+        self.root.after(150, inspect)
+        a._manage()
+        self.assertEqual(results, ["取消收藏", True, "收藏", True, True])
+        self.assertEqual(a.current, "B")
+        self.assertEqual(tuple(a.profile_cb.cget("values")), ("B",))
+        self.assertNotIn("A", a.profile_store.load())
+
+    def test_profile_exchange_conflicts(self):
+        from profiles_ui import merge_profiles
+        source = self.gui.profiles
+        merged = merge_profiles(source, source, lambda name: False)
+        self.assertEqual(len(merged), 4)
+        self.assertEqual(merged["A (2)"]["hotkey"], "")
+        self.assertEqual(source["A"]["hotkey"], "ctrl+1")
+        self.assertEqual(merge_profiles(source, source, lambda name: None), source)
+        self.assertEqual(decode("profiles", merged), merged)
+
+    def test_preferences_validation_and_roundtrip(self):
+        settings = decode("settings", {})
+        self.assertEqual(settings["view"], "高级")
+        self.assertEqual([k for k, v in settings["sounds"].items() if v], ["异常停止"])
+        settings.update(theme="深色", view="简洁", trigger="按住")
+        self.assertEqual(decode("settings", settings), settings)
+        with self.assertRaises(ValueError):
+            decode("settings", dict(settings, f4_hotkey="ctrl+f4"))
+        with self.assertRaises(ValueError):
+            decode("settings", dict(settings, mini_opacity=0))
+
     def test_selected_and_new_points_are_independent(self):
         a = self.gui
-        with patch.object(a, "_dialog", return_value="New"):
-            a._profile("rename")
+        def rename():
+            manager = next(w for w in self.root.winfo_children() if isinstance(w, ac.Manager))
+            with patch("profiles_ui.ask_name", return_value="New"):
+                manager.rename_btn.invoke()
+            manager.accept()
+        self.root.after(120, rename)
+        a._manage()
         self.assertEqual(a.current, "New")
         a.tree.selection_set("0")
         a.count_var.set("3")
@@ -529,6 +695,39 @@ class TestUI(unittest.TestCase):
         self.assertEqual(a.profile_store.load(), profiles)
         self.assertEqual(len(list(a.backups.directory.iterdir())), 1)
 
+    def test_compat_switch_scope_persistence_and_run(self):
+        a = self.gui
+        self.assertFalse(a.compat_switch.winfo_ismapped())
+        self.assertFalse(decode("settings", {})["follow"]["compat_click"])
+        with self.assertRaises(ValueError):
+            decode("settings", {"follow": {"compat_click": 1}})
+        a.mode_follow_rb.invoke()
+        self.root.update()
+        self.assertTrue(a.compat_switch.winfo_ismapped())
+        a.compat_switch.invoke()
+        self.assertTrue(a.settings_store.load()["follow"]["compat_click"])
+        a._toggle()
+        self.assertFalse(a.runner.busy)
+        self.assertIn("绑定", a.status_label.cget("text"))
+        a._snapshot(manual=True)
+        path = a.backups.scan()[0][0]
+        a.compat_switch.invoke()
+        self.assertFalse(a.settings_store.load()["follow"]["compat_click"])
+        with patch.object(a, "_dialog", return_value=path):
+            a._restore_backup()
+        self.assertTrue(a.compat_var.get())
+        a._view()
+        self.root.update()
+        self.assertFalse(a.compat_switch.winfo_ismapped())
+        self.assertIn("兼容点击", a.digest.cget("text"))
+        a._view()
+        a.targets[None] = Mock()
+        a.rule_vars["delay"].set("3")
+        a._toggle()
+        self.assertTrue(a.runner.task.compat_click)
+        self.assertTrue(a.compat_switch.instate(["disabled"]))
+        a._toggle()
+
     def test_restore_automatic_follow_snapshot(self):
         a = self.gui
         a.mode_var.set("follow")
@@ -564,6 +763,76 @@ class TestUI(unittest.TestCase):
         self.assertEqual(a.loop_var.get(), "14")
         self.assertFalse(a.topmost.get())
         self.assertFalse(a.runner.busy)
+
+    def test_backup_file_dialog_roundtrip(self):
+        a = self.gui
+        old = a.backups.scan()[0][0]
+        a.loop_var.set("37")
+        a._save_backup()
+        timer = a.backups.last_backup
+        dest = self.d / "external.json"
+        results = []
+
+        def inspect():
+            dlg = next(w for w in self.root.winfo_children() if isinstance(w, ac.BackupDialog))
+            try:
+                results.append(dlg.export_btn.instate(["disabled"]))
+                dlg.tree.selection_set(next(i for i, path in dlg.files.items() if path == old))
+                dlg._selection()
+                with patch("backup_dialog.filedialog.asksaveasfilename", return_value=str(dest)):
+                    dlg.export_btn.invoke()
+                results.append(dest.read_bytes() == old.read_bytes())
+                with patch("backup_dialog.filedialog.askopenfilename", return_value=str(dest)):
+                    dlg.import_backup()
+                added = dlg.files[dlg.tree.selection()[0]]
+                results.extend([added.name.startswith("manual-"), added.read_bytes() == old.read_bytes(),
+                                len(dlg.files), a.loop_var.get(), a.backups.last_backup == timer])
+                with patch.object(dlg, "_confirm", side_effect=[False, True]):
+                    dlg.ok()
+                    results.append(dlg.result is None)
+                    dlg.ok()
+            finally:
+                if dlg.winfo_exists():
+                    dlg.cancel()
+        self.root.after(100, inspect)
+        a._restore_backup()
+        self.assertEqual(results, [True, True, True, True, 3, "37", True, True])
+        self.assertNotEqual(a.loop_var.get(), "37")
+
+    def test_selected_profiles_and_backup_isolation(self):
+        a = self.gui
+        path = self.d / "selected.json"
+        old = a.backups.scan()[0][0]
+        results = []
+
+        def inspect():
+            dlg = next(w for w in self.root.winfo_children() if isinstance(w, ac.Manager))
+            try:
+                dlg.tree.selection_set("B")
+                with patch("profiles_ui.filedialog.asksaveasfilename", return_value=str(path)), patch("profiles_ui.messagebox.showinfo"):
+                    dlg.export()
+                with patch("profiles_ui.filedialog.askopenfilename", return_value=str(old)), patch("profiles_ui.messagebox.showerror") as error:
+                    dlg.load()
+                    results.append("备份管理" in error.call_args.args[1])
+            finally:
+                dlg.destroy()
+        self.root.after(100, inspect)
+        a._manage()
+        self.assertEqual(results, [True])
+        doc = json.loads(path.read_bytes())
+        self.assertEqual(set(doc), {"version", "profiles"})
+        self.assertEqual(set(doc["profiles"]), {"B"})
+        with self.assertRaisesRegex(ValueError, "方案管理"):
+            a.backups.import_backup(path, a.validate_import)
+        for dest in (self.d / "profiles.json", self.d / "settings.json", old, self.d / "app.exe"):
+            with self.assertRaises(ValueError):
+                a.backups.export_backup(old, dest)
+        data = json.loads(old.read_bytes())
+        data["profiles"]["B"]["hotkey"] = data["profiles"]["A"]["hotkey"]
+        path.write_text(json.dumps(data))
+        with self.assertRaises(ValueError):
+            a.backups.import_backup(path, a.validate_import)
+        self.assertEqual(a.backups.scan()[0], [old])
 
     def test_backup_cleanup_and_restore_confirmations(self):
         a = self.gui

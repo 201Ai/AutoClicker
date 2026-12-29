@@ -1,15 +1,17 @@
 """Local backup selection and confirmed cleanup."""
 from datetime import datetime
-import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from appearance import Dialog
 
 from storage import AUTO_BACKUP_COUNT, AUTO_BACKUP_DAYS
 
 
-class BackupDialog(simpledialog.Dialog):
-    def __init__(self, parent, manager):
+class BackupDialog(Dialog):
+    def __init__(self, parent, manager, validate_import):
+        self.validate_import = validate_import
         self.manager = manager
-        super().__init__(parent, "备份管理与恢复")
+        super().__init__(parent, "备份管理")
 
     def body(self, master):
         self.attributes("-topmost", True)
@@ -28,11 +30,17 @@ class BackupDialog(simpledialog.Dialog):
         self.tree.config(yscrollcommand=bar.set)
         ttk.Label(body, text=f"自动备份合计最多 {AUTO_BACKUP_COUNT} 份，超过 {AUTO_BACKUP_DAYS} 天自动清理。"
                   "手动备份需自行删除。").pack(anchor="w", pady=(10, 0))
-        self.feedback = ttk.Label(body, foreground="#225c96")
+        self.feedback = ttk.Label(body, wraplength=540, foreground="#225c96")
         self.feedback.pack(anchor="w", pady=(4, 0))
         return self.tree
 
     def buttonbox(self):
+        files = ttk.Frame(self, padding=(15, 0, 15, 10))
+        files.pack(fill="x")
+        ttk.Button(files, text="导入备份", command=self.import_backup).pack(side="left")
+        self.export_btn = ttk.Button(files, text="导出备份", command=self.export_backup)
+        self.export_btn.pack(side="left", padx=6)
+        ttk.Label(files, text="导入仅添加备份，恢复后才会替换当前配置。", style="Muted.TLabel").pack(side="left")
         row = ttk.Frame(self, padding=(15, 0, 15, 15))
         row.pack(fill="x")
         self.delete_btn = ttk.Button(row, text="删除所选备份", command=self.delete_selected)
@@ -68,8 +76,42 @@ class BackupDialog(simpledialog.Dialog):
 
     def _selection(self, event=None):
         state = "normal" if self.tree.selection() else "disabled"
+        self.export_btn.config(state=state)
         self.delete_btn.config(state=state)
         self.restore_btn.config(state=state)
+
+    def import_backup(self):
+        source = filedialog.askopenfilename(parent=self, title="导入备份", filetypes=[("JSON", "*.json")])
+        if not source:
+            return
+        try:
+            path = self.manager.import_backup(Path(source), self.validate_import)
+        except (OSError, ValueError, RecursionError) as exc:
+            self.feedback.config(text=f"导入失败，{exc}")
+            return
+        self.refresh("已加入手动备份，当前配置未更改")
+        for item, file in self.files.items():
+            if file == path:
+                self.tree.selection_set(item)
+                self.tree.see(item)
+                self._selection()
+                break
+
+    def export_backup(self):
+        selected = self.tree.selection()
+        if not selected:
+            return
+        path = self.files[selected[0]]
+        try:
+            stamp = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y%m%d_%H%M%S")
+            dest = filedialog.asksaveasfilename(
+                parent=self, title="导出备份", initialfile=f"AutoClicker-备份-{stamp}.json",
+                defaultextension=".json", filetypes=[("JSON", "*.json")])
+            if dest:
+                self.manager.export_backup(path, Path(dest))
+                self.feedback.config(text="已导出所选备份")
+        except (OSError, ValueError, RecursionError) as exc:
+            self.feedback.config(text=f"导出失败，{exc}")
 
     def _confirm(self, title, question):
         return messagebox.askyesno(title, question, parent=self, default="no")

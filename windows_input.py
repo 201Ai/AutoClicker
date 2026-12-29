@@ -1,6 +1,7 @@
 """Small Win32 adapters. No keyboard hook or global keystroke recording."""
 import ctypes as c
 from ctypes import wintypes as w
+from contextlib import contextmanager
 import queue
 import threading
 import time
@@ -39,6 +40,86 @@ def dpi_aware():
     except AttributeError:
         pass
     user.SetProcessDPIAware()
+
+
+class MonitorInfo(c.Structure):
+    _fields_ = [("size", w.DWORD), ("screen", w.RECT), ("work", w.RECT), ("flags", w.DWORD)]
+
+
+user.MonitorFromRect.restype = w.HANDLE
+
+
+def frame_rect(window):
+    rect = w.RECT()
+    hwnd = user.GetAncestor(window.winfo_id(), 2)
+    if not hwnd or not user.GetWindowRect(w.HWND(hwnd), c.byref(rect)):
+        raise c.WinError()
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+def work_area(bounds):
+    monitor = user.MonitorFromRect(c.byref(w.RECT(*bounds)), 2)
+    info = MonitorInfo()
+    info.size = c.sizeof(info)
+    if not user.GetMonitorInfoW(w.HANDLE(monitor), c.byref(info)):
+        raise c.WinError()
+    return info.work.left, info.work.top, info.work.right, info.work.bottom
+
+
+def centered(bounds, size, area):
+    left, top, right, bottom = bounds
+    width, height = size
+    x = (left + right - width) // 2
+    y = (top + bottom - height) // 2
+    return max(area[0], min(x, area[2]-width)), max(area[1], min(y, area[3]-height))
+
+
+def align_window(window, bounds):
+    # Use actual outer dimensions after Windows has applied the destination DPI.
+    left, top, right, bottom = frame_rect(window)
+    area = work_area(bounds)
+    x, y = centered(bounds, (right-left, bottom-top), area)
+    if (x, y) != (left, top):
+        window.geometry(f"+{x}+{y}")
+        window.update_idletasks()
+
+
+@contextmanager
+def center_native_dialogs():
+    """Position standard Windows dialogs owned by this UI thread only."""
+    callback = c.WINFUNCTYPE(c.c_ssize_t, c.c_int, w.WPARAM, w.LPARAM)
+    user.SetWindowsHookExW.restype = w.HANDLE
+    user.CallNextHookEx.restype = c.c_ssize_t
+    user.GetWindow.restype = w.HWND
+
+    @callback
+    def on_activate(code, handle, data):
+        if code == 5:  # HCBT_ACTIVATE
+            hwnd = w.HWND(handle)
+            name = c.create_unicode_buffer(32)
+            user.GetClassNameW(hwnd, name, len(name))
+            if name.value == "#32770":
+                owner = w.HWND(user.GetWindow(hwnd, 4))  # GW_OWNER
+                outer, rect = w.RECT(), w.RECT()
+                if (owner.value and user.IsWindowVisible(owner)
+                        and user.GetWindowRect(owner, c.byref(outer))
+                        and user.GetWindowRect(hwnd, c.byref(rect))):
+                    bounds = outer.left, outer.top, outer.right, outer.bottom
+                    size = rect.right - rect.left, rect.bottom - rect.top
+                    x, y = centered(bounds, size, work_area(bounds))
+                    user.SetWindowPos(hwnd, None, x, y, 0, 0, 0x15)
+        return user.CallNextHookEx(None, code, w.WPARAM(handle), w.LPARAM(data))
+
+    hook = user.SetWindowsHookExW(5, on_activate, None, kernel.GetCurrentThreadId())
+    try:
+        yield
+    finally:
+        if hook:
+            user.UnhookWindowsHookEx(w.HANDLE(hook))
+
+
+def window_at(xy):
+    return user.GetAncestor(user.WindowFromPoint(w.POINT(*xy)), 2)
 
 
 def monitors():

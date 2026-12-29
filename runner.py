@@ -35,6 +35,8 @@ class Task:
     max_clicks: int = 0
     deadline: float = 0
     guard: object = None
+    released: object = None
+    compat_click: bool = False
 
 
 class Halt(Exception):
@@ -45,6 +47,7 @@ class Runner:
     def __init__(self, click, monitors, clock=time.perf_counter):
         self.click, self.monitors, self.clock = click, monitors, clock
         self.thread = self.event = self.task = None
+        self.excluded_window = None
         self.reason = self.result = ""
         self.check_input = None
         self.elapsed = self.remaining = self.count = self.cycles = self.index = 0
@@ -57,6 +60,8 @@ class Runner:
     def start(self, task):
         if self.busy:
             return False
+        if task.compat_click and (task.points or not task.guard):
+            raise Halt("兼容点击仅适用于已绑定窗口的跟随鼠标模式")
         self.task = task
         self.event = threading.Event()
         self.reason = self.result = ""
@@ -106,6 +111,8 @@ class Runner:
         self._last = now
         if self.event.is_set():
             raise Halt("已停止")
+        if self.task.released and self.task.released():
+            raise Halt("已松开启停键")
         if self.task.deadline and time.time() >= self.task.deadline:
             raise Halt("已到今日停止时间")
         if self.task.duration and self.elapsed >= self.task.duration:
