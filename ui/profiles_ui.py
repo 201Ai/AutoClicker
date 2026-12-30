@@ -3,12 +3,12 @@ import json
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
-from appearance import bind_row_drag, ask_name, hint, show_dialog
+from ui.appearance import bind_row_drag, ask_name, hint, show_dialog
 
-from storage import SCHEMA, atomic_write, decode
-from windows_input import show_key
-from preferences_ui import notify
-from point_editor import reorder
+from core.storage import SCHEMA, atomic_write, decode
+from core.windows_input import show_key
+from ui.preferences_ui import notify
+from ui.point_editor import reorder
 
 
 def merge_profiles(existing, incoming, choose):

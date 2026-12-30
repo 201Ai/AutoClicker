@@ -4,6 +4,11 @@
 
 | 版本 | 标签内容 | Release |
 | --- | --- | --- |
+| [v2.0.1](https://github.com/201Ai/AutoClicker/tree/v2.0.1) | 汇总源码提交 | [下载](https://github.com/201Ai/AutoClicker/releases/tag/v2.0.1) |
+| v2.0.0 | [本地变更记录](docs/变更清单-v2.0.0.md) | 纳入 v2.0.1 |
+| v1.3.16 | [本地变更记录](docs/变更清单-v1.3.16.md) | 纳入 v2.0.1 |
+| v1.3.15 | [本地变更记录](docs/变更清单-v1.3.15.md) | 纳入 v2.0.1 |
+| v1.3.14 | [本地变更记录](docs/变更清单-v1.3.14.md) | 纳入 v2.0.1 |
 | [v1.3.13](https://github.com/201Ai/AutoClicker/tree/v1.3.13) | 源码提交 | [下载](https://github.com/201Ai/AutoClicker/releases/tag/v1.3.13) |
 | [v1.3.12](https://github.com/201Ai/AutoClicker/tree/v1.3.12) | 运行备份记录 | 随汇总版提供更新记录 |
 | [v1.3.11](https://github.com/201Ai/AutoClicker/tree/v1.3.11) | 运行备份记录 | 随汇总版提供更新记录 |

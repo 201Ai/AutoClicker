@@ -2,9 +2,9 @@
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from appearance import Dialog
+from ui.appearance import Dialog
 
-from storage import AUTO_BACKUP_COUNT, AUTO_BACKUP_DAYS
+from core.storage import AUTO_BACKUP_COUNT, AUTO_BACKUP_DAYS
 
 
 class BackupDialog(Dialog):

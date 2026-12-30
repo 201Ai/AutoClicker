@@ -10,10 +10,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import auto_clicker as ac
-from runner import Runner, Task, visible
-from storage import Store, DEFAULT_KEYS
-import windows_input as win
+from ui import main_window as ac
+from core.runner import Runner, Task, visible
+from core.storage import Store, DEFAULT_KEYS
+from core import windows_input as win
 
 SCREENS = ((-1920, 0, 0, 1080, 144, 144), (0, 0, 1920, 1080, 96, 96))
 POINTS = ((-200, 300), (400, 350))
@@ -37,6 +37,18 @@ class Files(unittest.TestCase):
 
 
 class StorageTests(Files):
+    def test_upgrade_backup_failure_blocks_start(self):
+        root = ac.tk.Tk()
+        self.addCleanup(root.destroy)
+        root.attributes("-alpha", 0)
+        originals = {path: path.read_bytes() for path in self.folder.glob("*.json")}
+        keys = Mock()
+        with patch.object(ac.Backups, "save", side_effect=PermissionError):
+            with self.assertRaisesRegex(ValueError, "升级前全量备份失败"):
+                ac.AutoClickerApp(root, self.folder, keys, Mock())
+        keys.assert_not_called()
+        self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
     def test_migration_and_edits_do_not_create_partial_backups(self):
         data = self.store.load()
         self.store.save(data)
@@ -57,7 +69,7 @@ class StorageTests(Files):
 
     def test_write_failure_and_external_change(self):
         data = self.store.load()
-        with patch("storage.os.replace", side_effect=PermissionError):
+        with patch("core.storage.os.replace", side_effect=PermissionError):
             with self.assertRaises(PermissionError):
                 self.store.save(data)
         self.assertEqual(self.store.path.read_bytes(), self.raw)
@@ -254,6 +266,24 @@ class WindowTests(Files):
             self.root.mainloop()
         self.assertFalse(a.runner.busy)
         self.assertEqual(self.store.load()["B"]["interval"], 1.7)
+
+    def test_stale_event_cannot_stop_new_run(self):
+        a = self.app
+        a._toggle()
+        self.root.after_cancel(a.poll_id)
+        a.events.put((a.revision, "f4_hotkey", a.runner.started_at - .01))
+        a._poll()
+        self.assertFalse(a.runner.event.is_set())
+        a.runner.stop()
+
+    def test_rebind_failure_is_not_manual(self):
+        a = self.app
+        a._toggle()
+        a.hotkeys.configure.side_effect = [ValueError("模拟冲突"), 2]
+        self.assertFalse(a._bind())
+        a.runner.thread.join(1)
+        self.assertIn("热键注册失败", a.runner.finish())
+        self.assertEqual(a.runner.kind.sound, "异常提示音")
 
     def test_rapid_toggle_does_not_ignore_stop_or_restart(self):
         a = self.app

@@ -1,11 +1,12 @@
 """Appearance and transient hints for the desktop UI."""
 from pathlib import Path
+import logging
 import tkinter as tk
 from tkinter import ttk, simpledialog
-import windows_input as win
+from core import windows_input as win
 import winreg
 
-ICON = Path(__file__).with_name("AutoClicker.ico")
+ICON = Path(__file__).resolve().parent.parent.joinpath("AutoClicker.ico")
 
 
 def dark_mode(theme):
@@ -194,7 +195,7 @@ TIPS = {
     "保存备份": "保存所有方案和设置",
     "备份管理": "导入、导出、恢复或清理备份",
     "撤销": "撤销上一次点位修改",
-    "绑定窗口": "限制点击范围，目标窗口失焦时停止",
+    "绑定窗口": "仅在目标窗口内点击，失焦时最多等待 1 秒",
     "应用到选中点位": "更新所选点位的按键方式、次数和点击后暂停",
     "清除热键": "立即移除所选方案的热键",
     "恢复所选备份": "替换全部方案和设置",
@@ -238,6 +239,13 @@ def hint(widget, text):
             popup = None
 
     def show():
+        try:
+            show_hint()
+        except (tk.TclError, OSError):
+            logging.warning("悬停提示不可用", exc_info=True)
+            hide()
+
+    def show_hint():
         nonlocal popup, timer
         timer = None
         if not widget.winfo_viewable():

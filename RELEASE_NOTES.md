@@ -1,3 +1,20 @@
+# AutoClicker v2.0.1 · 运行保护与任务列表
+
+Windows x64 · [便携版 ZIP](https://github.com/201Ai/AutoClicker/releases/download/v2.0.1/AutoClicker-v2.0.1-windows-x64.zip) · [SHA256SUMS.txt](https://github.com/201Ai/AutoClicker/releases/download/v2.0.1/SHA256SUMS.txt)
+
+本版汇总 v1.3.14 至 v2.0.1。中间版本使用同一工作树迭代，逐版改动见 [CHANGELOG](https://github.com/201Ai/AutoClicker/blob/v2.0.1/CHANGELOG.md) 和 [版本索引](https://github.com/201Ai/AutoClicker/blob/v2.0.1/VERSION_INDEX.md)。
+
+- v1.3.14～v1.3.16 调整迷你窗热键注册、各模式设置权限及禁用项提示。
+- v2.0.0 将核心与界面分层，新增会话任务列表、可选 Windows 原生点击、独立用户数据目录和手动更新检查。
+- v2.0.1 增加运行保护设置、有限等待及发送前复检，可配置列表暂停键。关闭运行中的列表前需确认。收到锁屏、挂起或会话断开通知时停止，恢复后手动启动。
+- 固定点位间隔偏移保护默认 20 像素，绑定跟随越界容差默认 16 像素、500 毫秒。应用最小化仍会停止。
+
+升级前退出旧版并保存全量备份。完整解压 ZIP，保留 EXE 旁的 `_internal`，双击 `AutoClicker.exe`。可在「备份管理」导入并确认恢复。格式仍为 3，旧配置需转换时会先校验全量备份。默认读取便携目录，`--user-data` 使用独立用户目录。
+
+Windows x64 回归 143 项通过，使用临时配置和模拟输入。特殊应用可能忽略定向点击。真实锁屏、休眠、远程会话断开及所有混合 DPI 组合仍待实机验证。
+
+---
+
 # AutoClicker v1.3.13
 
 发布日期为 2026 年 12 月 29 日。本次汇总 v1.3.4 至 v1.3.13，历史阶段版通过版本索引和标签追溯。部分阶段版仅留有运行备份，采用归档标签记录校验和，集中发布通过回归验证的最新版。

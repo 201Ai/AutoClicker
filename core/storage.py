@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-VERSION = "1.3.13"
+VERSION = "2.0.1"
 SCHEMA = 3
 MAX_INTERVAL = 9999
 MAX_LOOP = 99999
@@ -132,9 +132,33 @@ def normalize_opacities(settings):
     return result
 
 
+PROTECTION_DEFAULTS = dict(stop_on_move=True, move_px=20, stop_on_focus=True,
+                           edge_px=16, edge_ms=500)
+PROTECTION_RANGES = {"move_px": ("固定点位允许偏移", 1, 50),
+                     "edge_px": ("越界距离", 0, 200), "edge_ms": ("越界时间", 0, 5000)}
+
+
+def protection(data):
+    result = {k: data.get(k, default) for k, default in PROTECTION_DEFAULTS.items()}
+    for key, (label, low, high) in PROTECTION_RANGES.items():
+        if type(result[key]) is not int or not low <= result[key] <= high:
+            raise ValueError(f"{label}须为 {low}～{high} 的整数")
+    if any(type(result[k]) is not bool for k in ("stop_on_move", "stop_on_focus")):
+        raise ValueError("运行保护开关无效")
+    return result
+
+
+def run_keys(settings):
+    keys = {k: settings[k] for k in DEFAULT_KEYS}
+    if settings.get("pause_hotkey"):
+        keys["pause_hotkey"] = settings["pause_hotkey"]
+    return keys
+
+
 def preferences(data):
     result = {}
-    for key, choices in {"theme": ("跟随系统", "浅色", "深色"),
+    for key, choices in {"backend": ("PyAutoGUI", "Windows 原生"),
+                         "theme": ("跟随系统", "浅色", "深色"),
                          "minimize": ("保留任务栏图标", "最小化到托盘"),
                          "view": ("高级", "简洁"), "trigger": ("切换", "按住")}.items():
         value = data.get(key, choices[0])
@@ -144,7 +168,10 @@ def preferences(data):
     if result["trigger"] == "按住" and "+" in data.get("f4_hotkey", "f4"):
         raise ValueError("按住模式仅支持单键，请先修改开始/停止快捷键")
     opacity = data.get("mini_opacity", 95)
-    return dict(result, sounds=sound_settings(data.get("sounds", DEFAULT_SOUNDS)), mini_opacity=opacity)
+    pause = data.get("pause_hotkey", "")
+    if not isinstance(pause, str):
+        raise ValueError("任务列表暂停键无效")
+    return dict(result, **protection(data), pause_hotkey=pause, sounds=sound_settings(data.get("sounds", DEFAULT_SOUNDS)), mini_opacity=opacity)
 
 
 def decode(kind, data):
@@ -404,6 +431,12 @@ class Store:
         data = self.parse(self.previous) if self.previous is not None else decode(self.kind, {})
         self.locked = False
         return data
+
+    def needs_conversion(self, data):
+        if self.previous is None:
+            return False
+        doc = json.loads(self.previous.decode("utf-8-sig"))
+        return doc != {"version": SCHEMA, self.kind: data}
 
     def encode(self, data):
         if self.kind == "settings" and isinstance(data, dict):

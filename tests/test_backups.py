@@ -7,7 +7,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from storage import AUTO_BACKUP_COUNT, AUTO_BACKUP_DAYS, Store, Backups
+from core.storage import AUTO_BACKUP_COUNT, AUTO_BACKUP_DAYS, Store, Backups
 
 
 class BackupTests(unittest.TestCase):
@@ -115,7 +115,7 @@ class BackupTests(unittest.TestCase):
                    "original-settings-5.bak": b"{damaged"}
         for name, raw in partial.items():
             (self.manager.directory / name).write_bytes(raw)
-        with patch("storage.os.replace", side_effect=PermissionError):
+        with patch("core.storage.os.replace", side_effect=PermissionError):
             with self.assertRaises(PermissionError):
                 self.manager.save(self.profiles, self.settings)
         self.assertEqual({p.name for p in self.manager.directory.iterdir()}, set(partial))

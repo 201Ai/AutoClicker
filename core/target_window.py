@@ -3,8 +3,8 @@ import ctypes as c
 from ctypes import wintypes as w
 import os
 
-from runner import Halt, FOLLOW_EDGE_PX
-from windows_input import user
+from core.runner import End, Halt, RetryBeforeSend, FOLLOW_EDGE_PX
+from core.windows_input import user
 
 for func in ("GetForegroundWindow", "GetAncestor", "WindowFromPoint"):
     getattr(user, func).restype = w.HWND
@@ -33,8 +33,19 @@ user.SendInput.argtypes = [w.UINT, c.POINTER(Input), c.c_int]
 user.SendInput.restype = w.UINT
 
 
-def send_mouse_pair(button):
-    down, up = {"left": (0x02, 0x04), "right": (0x08, 0x10)}[button]
+def send_left(pressed):
+    event = Input()
+    event.mouse.flags = 2 if pressed else 4
+    if user.SendInput(1, c.byref(event), c.sizeof(Input)) != 1:
+        if pressed:
+            raise Halt("系统未接受鼠标按下操作")
+        user.mouse_event(4, 0, 0, 0, 0)
+        raise Halt("原生释放失败，已尝试备用释放，请检查鼠标状态", End.RELEASE_FAILURE)
+
+
+def send_mouse_pair(button, *, compat=False):
+    label = "兼容点击" if compat else "Windows 原生点击"
+    down, up = {"left": (0x02, 0x04), "right": (0x08, 0x10), "middle": (0x20, 0x40)}[button]
     events = (Input * 2)()
     events[0].mouse.flags = down
     events[1].mouse.flags = up
@@ -42,10 +53,10 @@ def send_mouse_pair(button):
     if sent == 1:
         # Only release a partially injected press. Never repeat a click.
         if not user.SendInput(1, c.byref(events[1]), c.sizeof(Input)):
-            raise Halt("兼容点击未能释放鼠标，请手动按下并松开鼠标键")
-        raise Halt("兼容点击发送不完整，已释放鼠标")
+            raise Halt(f"{label}未能释放鼠标，请手动按下并松开鼠标键", End.RELEASE_FAILURE)
+        raise Halt(f"{label}发送不完整，已释放鼠标", End.FAILURE)
     if sent != 2:
-        raise Halt("系统未接受兼容点击，请检查目标窗口权限")
+        raise Halt(f"系统未接受{label}，请检查目标窗口权限", End.FAILURE)
 
 
 def pid(hwnd):
@@ -95,7 +106,8 @@ class Target:
     def check_focus(self):
         self.alive()
         if user.GetForegroundWindow() != self.hwnd:
-            raise Halt("目标窗口失焦")
+            self.position()  # Hidden, resized or destroyed targets are not recoverable.
+            raise RetryBeforeSend("目标窗口失焦", 1)
         return self.position()
 
     def position(self):
@@ -117,13 +129,13 @@ class Target:
 
     def confirm(self, xy):
         if self.translate(self.expected) != xy:
-            raise Halt("目标窗口位置已变化")
+            raise RetryBeforeSend("目标窗口位置已变化", .1, moved=True)
         self.check_point(xy)
 
     def _hit_window(self, xy):
         child = user.WindowFromPoint(w.POINT(*xy))
         if not child or user.GetAncestor(child, 2) != self.hwnd:
-            raise Halt("目标位置被其他窗口遮挡")
+            raise RetryBeforeSend("目标位置被其他窗口遮挡")
         return child
 
     def check_point(self, xy):
@@ -136,7 +148,7 @@ class Target:
             raise Halt("点位超出目标窗口的内容区域")
         self._hit_window(xy)
 
-    def follow_hit(self):
+    def follow_hit(self, edge_px=FOLLOW_EDGE_PX):
         """None means a near miss. Never turn an outside point into a click."""
         left, top = self.check_focus()
         xy = cursor_position()
@@ -146,13 +158,13 @@ class Target:
             raise Halt("目标窗口没有可点击的内容区域")
         dx = max(left - x, 0, x - (left + width - 1))
         dy = max(top - y, 0, y - (top + height - 1))
-        if dx * dx + dy * dy > FOLLOW_EDGE_PX ** 2:
-            raise Halt(f"鼠标越界，偏离绑定窗口内容区域超过 {FOLLOW_EDGE_PX} 像素")
+        if dx * dx + dy * dy > edge_px ** 2:
+            raise Halt(f"鼠标越界，偏离绑定窗口内容区域超过 {edge_px} 像素")
         if dx or dy:
             return None
         return self._hit_window(xy), xy
 
-    def click_client(self, hit, button, *, compat=False):
+    def click_client(self, hit, button, *, compat=False, edge_px=FOLLOW_EDGE_PX):
         """Validate the same live target for both delivery methods."""
         child, xy = hit
         hwnd = w.HWND(child)
@@ -164,22 +176,22 @@ class Target:
         if not user.ScreenToClient(hwnd, c.byref(local)) or not user.GetClientRect(hwnd, c.byref(rect)):
             raise Halt("无法确认鼠标所在控件的位置")
         if not (0 <= local.x < min(rect.right, 32768) and 0 <= local.y < min(rect.bottom, 32768)):
-            raise Halt("鼠标位于控件的非内容区域")
+            raise RetryBeforeSend("鼠标位于控件的非内容区域")
         if not user.IsWindowEnabled(hwnd):
-            raise Halt("鼠标所在控件已禁用")
+            raise RetryBeforeSend("鼠标所在控件已禁用")
         if compat:
             info = GuiThreadInfo()
             info.size = c.sizeof(info)
             if not user.GetGUIThreadInfo(0, c.byref(info)) or info.active != self.hwnd:
                 raise Halt("无法确认兼容点击的前台窗口")
             if info.capture or info.menu or info.move:
-                raise Halt("窗口正在捕获鼠标、显示菜单或移动，兼容点击已停止")
+                raise RetryBeforeSend("窗口正在捕获鼠标、显示菜单或移动")
             if any(user.GetAsyncKeyState(vk) & 0x8000 for vk in (1, 2, 4, 5, 6, 16, 17, 18, 91, 92)):
-                raise Halt("检测到鼠标键或修饰键按下，兼容点击已停止")
+                raise RetryBeforeSend("检测到鼠标键或修饰键按下", 1)
         # Windows scales posted mouse coordinates for the receiving window.
         # A physical pixel can round-trip to its neighbour at fractional DPI.
         # Check origin and pointer separately to avoid discarding valid clicks.
-        if self.follow_hit() != hit:
+        if self.follow_hit(edge_px) != hit:
             return False
         current = w.POINT()
         if not user.ClientToScreen(hwnd, c.byref(current)) or (current.x, current.y) != (origin.x, origin.y):
@@ -187,15 +199,15 @@ class Target:
         if compat:
             if cursor_position() != xy:
                 return False
-            send_mouse_pair(button)
+            send_mouse_pair(button, compat=True)
             return True
         down, up, key = {"left": (0x0201, 0x0202, 1), "right": (0x0204, 0x0205, 2)}[button]
         pos = local.x | (local.y << 16)
         for message, flags in ((down, key), (up, 0)):
             if not user.PostMessageW(hwnd, message, flags, pos):
                 if c.get_last_error() == 5:
-                    raise Halt("绑定窗口拒绝点击，请检查两个程序的权限是否一致")
-                raise Halt("发送点击失败，请检查绑定窗口是否仍可用")
+                    raise Halt("绑定窗口拒绝点击，请检查两个程序的权限是否一致", End.FAILURE)
+                raise Halt("发送点击失败，请检查绑定窗口是否仍可用", End.FAILURE)
         return True
 
 
@@ -209,20 +221,24 @@ def cursor_position():
 MOUSE_STOP_RADIUS_PX = 8
 
 
-def moved_too_far(actual, expected):
+def moved_too_far(actual, expected, radius=MOUSE_STOP_RADIUS_PX):
     dx, dy = actual[0] - expected[0], actual[1] - expected[1]
-    return dx * dx + dy * dy > MOUSE_STOP_RADIUS_PX ** 2
+    return dx * dx + dy * dy > radius ** 2
 
 
 class InputCheck:
     """Poll between clicks and during holds, excluding the program's own moves."""
-    def __init__(self, fixed_xy, bound):
+    def __init__(self, fixed_xy, bound, *, radius=MOUSE_STOP_RADIUS_PX, focus=True):
         self.xy = fixed_xy
-        self.foreground = None if bound else user.GetForegroundWindow()
+        self.radius = radius
+        self.foreground = None if bound or not focus else user.GetForegroundWindow()
+
+    def can_resume(self):
+        return not self.foreground or self.foreground == user.GetForegroundWindow()
 
     def __call__(self):
-        if self.foreground and user.GetForegroundWindow() != self.foreground:
+        if not self.can_resume():
             raise Halt("前台窗口已失焦")
         if self.xy is not None:
-            if moved_too_far(cursor_position(), self.xy):
-                raise Halt(f"检测到鼠标移动，偏离固定点位超过 {MOUSE_STOP_RADIUS_PX} 像素")
+            if moved_too_far(cursor_position(), self.xy, self.radius):
+                raise Halt(f"检测到鼠标移动，偏离固定点位超过 {self.radius} 像素")

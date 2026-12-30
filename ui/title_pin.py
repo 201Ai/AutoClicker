@@ -3,7 +3,7 @@ import ctypes as c
 from ctypes import wintypes as w
 import tkinter as tk
 
-from windows_input import user
+from core.windows_input import user
 
 
 class TitleBarInfo(c.Structure):

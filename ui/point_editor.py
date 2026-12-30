@@ -3,12 +3,12 @@ import ctypes as c
 import math
 import tkinter as tk
 from tkinter import ttk, messagebox
-from appearance import Dialog, hint, integer_slider
+from ui.appearance import Dialog, hint, integer_slider
 from decimal import Decimal, InvalidOperation
 
-import windows_input as win
-from storage import ACTIONS, COLORS, MAX_INTERVAL, MAX_RADIUS, MIN_OPACITY, MIN_RADIUS, point, read_count
-from runner import Halt
+from core import windows_input as win
+from core.storage import ACTIONS, COLORS, MAX_INTERVAL, MAX_RADIUS, MIN_OPACITY, MIN_RADIUS, point, read_count
+from core.runner import Halt
 
 KEEP = "不修改"
 

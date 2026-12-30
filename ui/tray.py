@@ -2,7 +2,7 @@
 import threading
 import pystray
 from PIL import Image
-from appearance import ICON
+from ui.appearance import ICON
 
 
 class Tray:

@@ -1,8 +1,8 @@
 """Visible compact controller. Keep fixed click positions clear."""
 import tkinter as tk
 from tkinter import ttk
-import windows_input as win
-from appearance import hint
+from core import windows_input as win
+from ui.appearance import hint
 
 
 class Mini(tk.Toplevel):
@@ -20,14 +20,18 @@ class Mini(tk.Toplevel):
         self.caption.bind("<ButtonPress-1>", self.begin)
         self.caption.bind("<B1-Motion>", self.drag)
         self.caption.bind("<ButtonRelease-1>", lambda e: self.place_clear(snap=True))
-        self.toggle = ttk.Button(frame, command=app._toggle)
+        controls = ttk.Frame(frame)
+        controls.pack(fill="x")
+        self.toggle = ttk.Button(controls, command=app._toggle)
         self.toggle.pack(side="left", expand=True, fill="x")
-        self.settings_btn = ttk.Button(frame, text="设置", width=6, command=app._preferences)
+        self.settings_btn = ttk.Button(controls, text="设置", width=6, command=app._preferences)
         self.settings_btn.pack(side="left", padx=4)
-        ttk.Button(frame, text="展开", width=6, command=app._expand).pack(side="right")
+        ttk.Button(controls, text="展开", width=6, command=app._expand).pack(side="right")
+        self.panic_hint = ttk.Label(frame, width=36, anchor="center", justify="center",
+                                    wraplength=265, style="Muted.TLabel")
+        self.panic_hint.pack(fill="x", pady=(5, 0))
         hint(self.caption, "拖动移动迷你窗，采集请展开并切换到高级模式")
         self.refresh()
-        self.update_idletasks()
         bounds = win.frame_rect(app.root)
         self.move(*win.centered(bounds, (self.winfo_reqwidth(), self.winfo_reqheight()), win.work_area(bounds)))
 
@@ -78,10 +82,17 @@ class Mini(tk.Toplevel):
 
     def refresh(self):
         app = self.app
+        old_size = self.winfo_reqwidth(), self.winfo_reqheight()
         label = app.current if app.mode == "fixed" else "跟随鼠标"
         status = app.status_label.cget("text")
         if app.runner.busy:
             status += f" · {int(app.runner.elapsed)} 秒"
         self.caption.configure(text=f"{label[:10]}  {status}", wraplength=265)
+        key = win.show_key((app.keys.get("panic_hotkey") or "").strip())
+        self.panic_hint.configure(text=f"紧急停止  {key}" if key else "紧急停止快捷键未设置")
         self.settings_btn.configure(state="disabled" if app.runner.busy else "normal")
         self.toggle.configure(text=app.start_btn.cget("text"), state=app.start_btn.cget("state"))
+        self.update_idletasks()
+        if self.winfo_ismapped() and old_size != (self.winfo_reqwidth(), self.winfo_reqheight()):
+            win.align_window(self, win.frame_rect(self))
+            self.position = self.winfo_x(), self.winfo_y()

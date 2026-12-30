@@ -210,6 +210,8 @@ class Hotkeys:
         self.thread.start()
 
     def configure(self, keys):
+        if not self.thread.is_alive():
+            raise RuntimeError("热键服务异常退出，请重新启动程序")
         codes = check_keys(keys)
         reply = queue.Queue()
         self.requests.put((codes, reply))
@@ -246,6 +248,7 @@ class Hotkeys:
     def _listen(self):
         msg = w.MSG()
         self.actions = {}
+        normal_close = False
         try:
             while True:
                 while user.PeekMessageW(c.byref(msg), None, WM_HOTKEY, WM_HOTKEY, 1):
@@ -259,13 +262,15 @@ class Hotkeys:
                 except queue.Empty:
                     continue
                 if req is None:
+                    normal_close = True
                     break
                 codes, reply = req
                 reply.put((self._apply(codes), self.revision))
         finally:
+            if not normal_close:
+                self.cancel(failed=True)
             for ident in self.bound.values():
                 user.UnregisterHotKey(None, ident)
-            self.cancel()
 
     def close(self):
         self.requests.put(None)
