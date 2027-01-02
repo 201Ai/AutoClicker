@@ -57,26 +57,44 @@ class BackupTests(unittest.TestCase):
         self.assertTrue(self.stores["settings"].load().get("topmost", True))
 
     def test_age_count_and_manual_protection(self):
-        f = self.manager.save(self.profiles, self.settings, manual=True)
-        for i in range(10):
-            self.profiles["A"]["loop_count"] = i
-            self.stores["profiles"].save(self.profiles)
-            self.settings["geo"] = str(i)
-            self.stores["settings"].save(self.settings)
-            self.manager.save(self.profiles, self.settings)
+        manual = self.manager.save(self.profiles, self.settings, manual=True)
+        automatic = [self.manager.save(self.profiles, self.settings) for _ in range(10)]
         history, stale = self.manager.scan()
         self.assertFalse(stale)
-        self.assertEqual(len(history), AUTO_BACKUP_COUNT + 1)
+        self.assertEqual(len(history), len(automatic) + 1)
         stamp = time.time() - (AUTO_BACKUP_DAYS + 1) * 86400
-        auto = next(item for item in history if item != f)
-        for item in (auto, f):
-            os.utime(item, (stamp, stamp))
-        self.assertEqual(self.manager.scan()[1], [auto])
-        self.manager.clean()
-        self.assertFalse(auto.exists())
-        self.assertTrue(f.exists())
-        self.manager.delete(f)
-        self.assertFalse(f.exists())
+        for index, item in enumerate([manual, *automatic]):
+            os.utime(item, (stamp + index, stamp + index))
+        self.assertEqual(self.manager.scan()[1], automatic[:-AUTO_BACKUP_COUNT][::-1])
+        timer = self.manager.last_backup
+        another_manual = self.manager.save(self.profiles, self.settings, manual=True)
+        self.assertEqual(self.manager.last_backup, timer)
+        self.assertTrue(all(item.exists() for item in automatic))
+        newest = self.manager.save(self.profiles, self.settings)
+        self.assertEqual(set(self.manager.scan()[0]),
+                         {newest, manual, another_manual, *automatic[-(AUTO_BACKUP_COUNT - 1):]})
+        self.manager.delete(manual)
+        self.assertFalse(manual.exists())
+
+    def test_failed_verification_skips_cleanup(self):
+        automatic = [self.manager.save(self.profiles, self.settings) for _ in range(AUTO_BACKUP_COUNT + 1)]
+        stamp = time.time() - (AUTO_BACKUP_DAYS + 1) * 86400
+        for index, item in enumerate(automatic):
+            os.utime(item, (stamp + index, stamp + index))
+        timer = self.manager.last_backup
+        with patch.object(self.manager, "read", side_effect=ValueError("校验失败")):
+            with self.assertRaises(ValueError):
+                self.manager.save(self.profiles, self.settings)
+        self.assertEqual(set(self.manager.directory.iterdir()), set(automatic))
+        self.assertEqual(self.manager.last_backup, timer)
+
+    def test_old_backups_stay_when_under_minimum(self):
+        automatic = [self.manager.save(self.profiles, self.settings) for _ in range(AUTO_BACKUP_COUNT - 1)]
+        stamp = time.time() - (AUTO_BACKUP_DAYS + 1) * 86400
+        for index, item in enumerate(automatic):
+            os.utime(item, (stamp + index, stamp + index))
+        newest = self.manager.save(self.profiles, self.settings)
+        self.assertEqual(self.manager.scan(), ([newest, *automatic[::-1]], []))
 
     def test_cleanup_ignores_unmanaged_files(self):
         self.manager.directory.mkdir()
@@ -106,7 +124,7 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(self.stores["profiles"].load(), data["profiles"])
             self.assertEqual(set(data["profiles"]), {"A", "B"})
 
-    def test_prune_only_incomplete_files_after_successful_write(self):
+    def test_preserve_unverified_files_and_failed_writes(self):
         self.manager.directory.mkdir()
         before = {k: store.path.read_bytes() for k, store in self.stores.items()}
         partial = {"profiles-1.json": before["profiles"], "settings-2.json": before["settings"],
@@ -124,7 +142,7 @@ class BackupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.manager.restore({"profiles": {}, "settings": {}}, self.stores)
         newest = self.manager.save(self.profiles, self.settings)
-        self.assertEqual(list(self.manager.directory.iterdir()), [newest])
+        self.assertEqual({item.name for item in self.manager.directory.iterdir()}, {*partial, newest.name})
         self.assertEqual({k: store.path.read_bytes() for k, store in self.stores.items()}, before)
         self.assertEqual(self.manager.scan(), ([newest], []))
 
@@ -138,10 +156,9 @@ class BackupTests(unittest.TestCase):
         manual = self.manager.directory / "manual-1.json"
         manual.write_text(json.dumps(legacy))
         os.utime(manual, (stamp - 1, stamp - 1))
-        self.manager.clean()
         self.assertEqual(self.manager.scan(), ([auto, manual], []))
         latest = self.manager.save(self.profiles, self.settings)
-        self.assertEqual(self.manager.scan(), ([latest, manual], []))
+        self.assertEqual(self.manager.scan(), ([latest, auto, manual], []))
 
     def test_external_changes_block_both_writes(self):
         f = self.manager.save(self.profiles, self.settings, manual=True)

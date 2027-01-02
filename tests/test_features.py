@@ -11,10 +11,16 @@ from unittest.mock import patch, Mock
 from ui import main_window as ac
 from core.runner import Runner, Task, Step, Halt
 from ui.point_editor import fmt, seconds, reorder
-from core.storage import point, limits, decode
+from core.storage import PROTECTION_RANGES, point, limits, decode
 from core import target_window as tw
 
 LAYOUT = ((-1920, 0, 0, 1080, 144, 144), (0, 0, 1920, 1080, 96, 96))
+
+
+def descendants(widget):
+    for child in widget.winfo_children():
+        yield child
+        yield from descendants(child)
 
 
 class TestOptions(unittest.TestCase):
@@ -162,7 +168,7 @@ class TestTasks(unittest.TestCase):
             mouse.position.return_value = (12, 30)
             mouse.FailSafeException = RuntimeError
             self.runner.click = ac.click
-            self.start((Step((12, 30), 5, "left"),))
+            self.start((Step((12, 30), 5, "left"),), stop_on_move=True)
             time.sleep(.1)
             coords[0] += 1
             time.sleep(.08)
@@ -327,6 +333,10 @@ class TestUI(unittest.TestCase):
         self.root.attributes("-alpha", 0)
         self.click = Mock()
         self.gui = ac.AutoClickerApp(self.root, self.d, Mock(), self.click)
+        # Tests using synthetic screen coordinates opt into their own target checks.
+        guards = patch.object(self.gui, "_fixed_guards", return_value=())
+        guards.start()
+        self.addCleanup(guards.stop)
         self.root.update()
         self.addCleanup(self.gui._on_close)
 
@@ -338,25 +348,33 @@ class TestUI(unittest.TestCase):
         a = self.gui
         def exercise(dlg, parent, **kwargs):
             tabs = next(w for w in dlg.winfo_children() if isinstance(w, ac.ttk.Notebook))
-            tabs.select(3)
+            self.assertEqual([tabs.tab(page, "text") for page in tabs.tabs()], ["常规", "高级", "关于"])
+            tabs.select(1)
             dlg.update_idletasks()
-            self.assertEqual(tabs.tab(3, "text"), "运行保护")
             fields = dlg.protection_fields
             if a.mode == "fixed":
+                boxes = {str(w.cget("variable")): w for w in descendants(tabs)
+                         if isinstance(w, ac.ttk.Checkbutton)}
+                self.assertTrue(boxes[str(fields["fixed_safety"])].instate(["!disabled"]))
+                self.assertTrue(boxes[str(fields["stop_on_move"])].instate(["disabled"]))
+                fields["fixed_safety"].set(False)
+                self.assertTrue(boxes[str(fields["stop_on_move"])].instate(["!disabled"]))
+                fields["stop_on_move"].set(True)
                 fields["move_px"].set("51")
+                subpages = next(w for w in descendants(tabs) if isinstance(w, ac.ttk.Notebook))
+                subpages.select(1)
+                tabs.select(0)
                 dlg.apply_btn.invoke()
-                self.assertEqual(a.settings["move_px"], 20)
+                self.assertEqual(tabs.index(tabs.select()), 1)
+                self.assertEqual(subpages.index(subpages.select()), 0)
+                self.assertEqual(a.settings["move_px"], 30)
                 fields["move_px"].set("31")
                 fields["edge_ms"].set("12")
-                fields["stop_on_focus"].set(False)
-                with patch.object(a, "_record", return_value="f9"):
-                    dlg.pause_key_btn.invoke()
+                fields["stop_on_focus"].set(True)
                 dlg.apply_btn.invoke()
                 self.assertEqual(a.settings_store.load()["move_px"], 31)
                 self.assertEqual(a.settings["edge_ms"], 500)
-                self.assertFalse(a.settings["stop_on_focus"])
-                self.assertNotIn("pause_hotkey", a._active_keys(a.keys))
-                self.assertEqual(a.keys["pause_hotkey"], "f9")
+                self.assertTrue(a.settings["stop_on_focus"])
             else:
                 fields["edge_ms"].set("0")
                 fields["edge_px"].set("200")
@@ -371,61 +389,53 @@ class TestUI(unittest.TestCase):
             a.mode_follow_rb.invoke()
             a._preferences()
 
-    def test_sequence_hotkey_and_close_confirmation(self):
-        app = self.gui
-        app.apply_preferences({"pause_hotkey": "f9"})
-        def exercise(dlg, parent):
-            dlg.mode.set("等待秒数")
-            dlg.amount.delete(0, "end")
-            dlg.amount.insert(0, "10")
-            dlg.add()
-            dlg.start()
-            self.assertIn("pause_hotkey", app._active_keys(app.keys))
-            app.events.put((app.revision, "pause_hotkey", time.monotonic()))
-            self.root.after_cancel(app.poll_id)
-            app._poll()
-            self.assertTrue(app.runner.pause_ready.wait(1))
-            with patch("ui.sequence.messagebox.askyesno", side_effect=[False, True]) as ask:
-                dlg.close()
-                self.root.after(120, self.root.quit)
-                self.root.mainloop()
-                self.assertTrue(app.runner.paused.is_set())
-                dlg.close()
-                self.root.after(400, self.root.quit)
-                self.root.mainloop()
-                self.assertEqual(ask.call_count, 2)
-            self.assertFalse(dlg.winfo_exists())
-            self.assertFalse(app.runner.busy)
-            self.assertIn("关闭任务列表", app.runner.reason)
-        with patch("ui.sequence.show_dialog", exercise):
-            app._sequence()
-        self.assertNotIn("pause_hotkey", app._active_keys(app.keys))
+    def test_main_controls_and_emergency(self):
+        a = self.gui
+        self.assertEqual(a.keys, {"f2_hotkey": "f2", "f4_hotkey": "f4", "panic_hotkey": "f6"})
+        self.assertFalse(hasattr(a, "sequence_btn"))
+        self.assertIn("启动", a.start_btn.cget("text"))
+        self.assertTrue(a.emergency_btn.instate(["disabled"]))
+        for left, right in ((a.save_backup_btn, a.backup_btn), (a.btn_new, a.manage_btn),
+                            (a.emergency_btn, a.start_btn)):
+            self.assertEqual(left.winfo_width(), right.winfo_width())
+            self.assertEqual(left.winfo_rooty(), right.winfo_rooty())
+            self.assertEqual(right.winfo_rootx(), left.winfo_rootx() + left.winfo_width() + 6)
+            self.assertEqual(right.winfo_rootx() + right.winfo_width(),
+                             a.pref_btn.winfo_rootx() + a.pref_btn.winfo_width())
+        for button in (a.save_backup_btn, a.backup_btn, a.btn_new, a.manage_btn):
+            self.assertEqual((button.winfo_width(), button.winfo_height()),
+                             (a.pref_btn.winfo_width(), a.pref_btn.winfo_height()))
+        for compact in (False, True):
+            if compact:
+                a._view()
+            a.rule_vars["delay"].set("10")
+            with patch.object(ac, "notify"):
+                a.start_btn.invoke()
+                self.assertTrue(a.runner.busy)
+                self.assertTrue(a.emergency_btn.instate(["!disabled"]))
+                a.emergency_btn.invoke()
+                self.assertTrue(a.runner.event.is_set())
+                a.runner.thread.join(1)
+                self.root.after_cancel(a.poll_id)
+                a._poll()
+            self.assertEqual(a.runner.kind, ac.End.EMERGENCY)
+            self.assertTrue(a.emergency_btn.instate(["disabled"]))
+            self.click.assert_not_called()
+            a.panic_until = 0
 
-    def test_sequence_dialog(self):
-        from ui import sequence
-        app = self.gui
-        def exercise(dialog, parent):
-            dialog.profile.set("A")
-            dialog.add()
-            self.assertEqual(len(app.sequence_rows), 1, dialog.status["text"])
-            dialog.start()
-            self.assertTrue(app.sequence_active, dialog.status["text"])
-            self.assertEqual(set(app._active_keys(app.keys)), {"panic_hotkey", "f4_hotkey"})
-            dialog.space(None)
-            dialog.space(None)
-            self.assertTrue(app.runner.paused.is_set())
-            dialog.release_space(None)
-            dialog.space(None)
-            app.runner.thread.join(2)
-            self.assertEqual(self.click.call_count, 2)
-            self.root.after(130, dialog.close)
-            dialog.wait_window()
-        with patch.object(sequence, "show_dialog", exercise):
-            app._sequence()
-        self.assertFalse(app.sequence_active)
-        self.assertFalse(app.modal)
-        self.assertFalse(app.runner.busy)
-        self.assertEqual(len(app.sequence_rows), 1)
+    def test_long_controls_preserve_status_space(self):
+        a = self.gui
+        with patch.dict(a.keys, f4_hotkey="ctrl+shift+alt+win+page down",
+                        panic_hotkey="ctrl+shift+alt+win+backspace"):
+            a._labels()
+            a._resize()
+            self.root.update()
+            self.assertGreater(a.status_label.winfo_width(), a.start_btn.winfo_width())
+            self.assertLessEqual(a.status_label.winfo_rooty() + a.status_label.winfo_height(),
+                                 a.start_btn.winfo_rooty())
+        a._labels()
+        self.root.update_idletasks()
+        self.assertEqual(a.status_label.pack_info()["side"], "left")
 
     def test_minimize_preference(self):
         a = self.gui
@@ -515,8 +525,6 @@ class TestUI(unittest.TestCase):
                     r.task = Mock(points=[], duration=10, loop_count=0, max_clicks=0, compat_click=False)
                     r.elapsed, r.count, r.cycles, r.remaining = 4, 3, 2, 0
                     r.waiting_for = "兼容点击 · 等待恢复 · 窗口正在捕获鼠标、显示菜单或移动"
-                    r.resume_notice = "请切回原窗口后继续"
-                    r.paused.is_set.return_value = False
                     for r.busy in (True, False):
                         a._editing(not r.busy)
                         a._statistics()
@@ -524,16 +532,8 @@ class TestUI(unittest.TestCase):
                         a._check_size()
                         self.root.update_idletasks()
                         self.assertEqual(before, (self.root.geometry(), self.root.minsize()))
-                        if r.busy:
-                            r.paused.is_set.return_value = True
-                            a._statistics()
-                            self.root.update_idletasks()
-                            a._check_size()
-                            self.root.update_idletasks()
-                            self.assertEqual(before, (self.root.geometry(), self.root.minsize()))
-                            r.paused.is_set.return_value = False
                         self.assertEqual(bool(a.progress_row.winfo_ismapped()), r.busy)
-                        self.assertLessEqual(a.footer_hint.winfo_rooty()+a.footer_hint.winfo_height(),
+                        self.assertLessEqual(a.start_btn.winfo_rooty()+a.start_btn.winfo_height(),
                                              self.root.winfo_rooty()+self.root.winfo_height())
                         if r.busy:
                             self.assertLess(a.point_table.winfo_height(), table_height)
@@ -660,7 +660,7 @@ class TestUI(unittest.TestCase):
                 self.assertTrue(all(item == original for item in changes), changes)
                 self.assertTrue(a.tree.bbox("49"))
                 self.assertEqual(a._selected(), [49])
-                self.assertLessEqual(a.footer_hint.winfo_rooty()+a.footer_hint.winfo_height(),
+                self.assertLessEqual(a.start_btn.winfo_rooty()+a.start_btn.winfo_height(),
                                      self.root.winfo_rooty()+self.root.winfo_height())
 
     def test_editor_inputs_align(self):
@@ -702,7 +702,7 @@ class TestUI(unittest.TestCase):
         a.mode_fixed_rb.invoke()
         self.root.update()
         self.assertTrue(a.profile_cb.winfo_ismapped())
-        self.assertLessEqual(a.footer_hint.winfo_rooty() + a.footer_hint.winfo_height(),
+        self.assertLessEqual(a.start_btn.winfo_rooty() + a.start_btn.winfo_height(),
                              self.root.winfo_rooty() + self.root.winfo_height())
         self.assertFalse(a.point_tools.winfo_ismapped())
 
@@ -719,14 +719,13 @@ class TestUI(unittest.TestCase):
         self.assertTrue(a.mini.winfo_viewable())
         self.assertEqual(set(a._active_keys(a.keys)), {"f4_hotkey", "panic_hotkey"})
         self.assertEqual(set(a.hotkeys.configure.call_args.args[0]), {"f4_hotkey", "panic_hotkey"})
-        self.assertIn(ac.win.show_key(a.keys["panic_hotkey"]), a.mini.panic_hint.cget("text"))
-        with patch.dict(a.keys, panic_hotkey="ctrl+f9"):
-            a.mini.refresh()
-            self.assertIn("Ctrl+F9", a.mini.panic_hint.cget("text"))
-        with patch.dict(a.keys, panic_hotkey=""):
-            a.mini.refresh()
-            self.assertIn("未设置", a.mini.panic_hint.cget("text"))
-        a.mini.refresh()
+        self.assertEqual([button.cget("text") for button in (
+            a.mini.toggle, a.mini.emergency_btn, a.mini.settings_btn, a.mini.expand_btn
+        )], ["", "", "", ""])
+        for button, icon in ((a.mini.toggle, "play"), (a.mini.settings_btn, "settings"),
+                             (a.mini.expand_btn, "expand"), (a.mini.emergency_btn, "emergency")):
+            self.assertEqual(button.cget("image")[0], str(a.icons[icon]))
+        self.assertTrue(a.mini.emergency_btn.instate(["disabled"]))
         a.events.put((a.revision, "f2_hotkey", ac.time.monotonic()))
         a.events.put((a.revision, "switch:B", ac.time.monotonic()))
         self.root.after_cancel(a.poll_id)
@@ -743,9 +742,13 @@ class TestUI(unittest.TestCase):
         self.assertFalse(a.minimized)
         a.mini.move(left+120, top+45)
         moved = ac.win.frame_rect(a.mini)
-        a._toggle()
+        a.mini.toggle.invoke()
         self.assertTrue(a.runner.busy)
-        a._toggle()
+        a.mini.refresh()
+        self.assertEqual(a.mini.toggle.cget("image")[0], str(a.icons["stop"]))
+        self.assertTrue(a.mini.emergency_btn.instate(["!disabled"]))
+        a.mini.emergency_btn.invoke()
+        self.assertTrue(a.runner.event.is_set())
         a._expand()
         self.root.update()
         self.assertIsNone(a.mini)
@@ -873,7 +876,7 @@ class TestUI(unittest.TestCase):
             finally:
                 if dlg.winfo_exists():
                     dlg.destroy()
-        for save, expected in [(False, 95), (True, 37)]:
+        for save, expected in [(False, 90), (True, 37)]:
             self.root.after(120, edit, save)
             a._preferences()
             self.assertEqual(round(a.mini.attributes("-alpha") * 100), expected)
@@ -908,17 +911,17 @@ class TestUI(unittest.TestCase):
             self.assertEqual(a.settings["sounds"], expected)
             a._snapshot(manual=True)
             self.assertEqual(a.backups.read(a.backups.scan()[0][0])["settings"]["sounds"], expected)
-        self.assertEqual(checks, ["全部静音", "恢复音量", "恢复音量", "全部静音", "恢复音量", "全部静音"])
+        self.assertEqual(checks, ["全部静音", "解除静音", "解除静音", "全部静音", "解除静音", "全部静音"])
 
     def test_preferences_validation_and_roundtrip(self):
         settings = decode("settings", {})
         self.assertEqual(settings["view"], "高级")
-        self.assertEqual(settings["sounds"], dict(normal=False, alert=True, muted=False, volume=45))
+        self.assertEqual(settings["sounds"], dict(normal=True, alert=True, muted=False, volume=50))
         settings.update(theme="深色", view="简洁", trigger="按住")
         self.assertEqual(decode("settings", settings), settings)
         with self.assertRaises(ValueError):
             decode("settings", dict(settings, f4_hotkey="ctrl+f4"))
-        self.assertEqual(settings["mini_opacity"], 95)
+        self.assertEqual(settings["mini_opacity"], 90)
         for key in ("marker_opacity", "mini_opacity"):
             for value, wanted in [(-1, 30), (0, 30), (29, 30), (30, 30), (64, 64), (101, 100)]:
                 self.assertEqual(decode("settings", {key: value})[key], wanted)
@@ -1113,7 +1116,7 @@ class TestUI(unittest.TestCase):
             try:
                 button = dlg.key_buttons["f2_hotkey"]
                 tabs = next(w for w in dlg.winfo_children() if isinstance(w, ac.ttk.Notebook))
-                tabs.select(1)
+                tabs.select(0)
                 self.root.update_idletasks()
                 buttons = dlg.key_buttons.values()
                 seen.append(len({(b.winfo_rootx(), b.winfo_width()) for b in buttons}) == 1)
@@ -1147,18 +1150,17 @@ class TestUI(unittest.TestCase):
             try:
                 tabs = next(w for w in dlg.winfo_children() if isinstance(w, ac.ttk.Notebook))
                 general = tabs.nametowidget(tabs.tabs()[0])
-                radios = {w.cget("text"): w for row in general.winfo_children()
-                          for w in row.winfo_children() if isinstance(w, ac.ttk.Radiobutton)}
+                radios = {w.cget("text"): w for w in descendants(general)
+                          if isinstance(w, ac.ttk.Radiobutton)}
                 seen.append(radios["最小化到托盘"].instate(["disabled"]))
                 radios["最小化到托盘"].invoke()
                 seen.append(dlg.apply_btn.instate(["disabled"]))
                 radios["按住"].invoke()
                 dlg.opacity.set(74)
-                tabs.select(1)
                 with patch.object(a, "_record", side_effect=["f8", "ctrl+f9"]):
                     for btn in dlg.key_buttons.values():
                         btn.invoke()
-                tabs.select(2)
+                tabs.select(1)
                 dlg.apply_btn.invoke()
                 seen.append(dlg.apply_btn.instate(["disabled"]))
                 dlg.opacity.set(52)
@@ -1175,7 +1177,7 @@ class TestUI(unittest.TestCase):
         self.assertEqual(saved["mini_opacity"], 74)
         self.assertEqual(round(a.mini.attributes("-alpha")*100), 74)
         self.assertEqual(a.keys, {"f2_hotkey":"f2", "f4_hotkey":"f8", "panic_hotkey":"ctrl+f9"})
-        self.assertIn("Ctrl+F9", a.mini.panic_hint.cget("text"))
+        self.assertEqual(a.mini.emergency_btn.cget("image")[0], str(a.icons["emergency"]))
         a._expand()
         a.apply_preferences({"minimize": "最小化到托盘", "mini_opacity": 46})
         self.assertEqual(a.settings["minimize"], "最小化到托盘")
@@ -1187,9 +1189,9 @@ class TestUI(unittest.TestCase):
         def edit():
             dlg = next(w for w in self.root.winfo_children() if isinstance(w, ac.Preferences))
             tabs = next(w for w in dlg.winfo_children() if isinstance(w, ac.ttk.Notebook))
-            tabs.select(1)
+            tabs.select(0)
             self.root.update_idletasks()
-            states.append(tabs.tab(1, "text") == "快捷键" and all(
+            states.append(tabs.tab(0, "text") == "常规" and all(
                 btn.winfo_viewable() for btn in dlg.key_buttons.values()))
             choices = ["f7", "f8", "ctrl+f9"] if a.settings["view"] == "高级" else ["f10", "ctrl+f11"]
             with patch.object(a, "_record", side_effect=choices):
@@ -1202,7 +1204,7 @@ class TestUI(unittest.TestCase):
         self.assertIn("F7", a.point_hint.cget("text"))
         self.assertEqual(a.points_frame.cget("text"), "点位列表")
         self.assertIn("F8", a.start_btn.cget("text"))
-        self.assertIn("Ctrl+F9", a.footer_hint.cget("text"))
+        self.assertIn("Ctrl+F9", a.emergency_btn.cget("text"))
         a._view()
         self.root.after(140, edit)
         a._preferences()
@@ -1256,8 +1258,8 @@ class TestUI(unittest.TestCase):
                 self.root.update()
                 self.assertGreaterEqual(a.canvas.winfo_height(), a.content.winfo_reqheight())
                 self.assertGreaterEqual(a.canvas.winfo_width(), a.content.winfo_reqwidth())
-                self.assertTrue(a.footer_hint.winfo_ismapped())
-                self.assertLessEqual(a.footer_hint.winfo_rooty()+a.footer_hint.winfo_height(),
+                self.assertTrue(a.start_btn.winfo_ismapped())
+                self.assertLessEqual(a.start_btn.winfo_rooty()+a.start_btn.winfo_height(),
                                      self.root.winfo_rooty()+self.root.winfo_height())
                 before = self.root.minsize()
                 self.root.geometry("1100x900")
@@ -1276,7 +1278,16 @@ class TestUI(unittest.TestCase):
                 checks.append(dlg.apply_btn.instate(["disabled"]))
                 dlg.opacity.set(68)
                 checks.append(dlg.apply_btn.instate(["disabled"]))
-                tabs.select(2)
+                tabs.select(1)
+                dlg.update_idletasks()
+                advanced = tabs.nametowidget(tabs.select())
+                self.assertEqual(set(dlg.protection_fields), {
+                    *PROTECTION_RANGES, "stop_on_focus", "stop_on_move", "wait_return", "fixed_safety",
+                })
+                backend = next(widget for widget in descendants(advanced)
+                               if isinstance(widget, ac.ttk.Radiobutton)
+                               and widget.cget("text") == "Windows 原生")
+                backend.invoke()
                 checks.append(a.settings["mini_opacity"])
                 dlg.volume.set(26)
                 dlg.apply_btn.invoke()
@@ -1289,9 +1300,10 @@ class TestUI(unittest.TestCase):
                 dlg.destroy()
         self.root.after(160, interact)
         a._preferences()
-        self.assertEqual(checks, [True, True, 95, True, 95, True])
+        self.assertEqual(checks, [True, True, 90, True, 90, True])
         self.assertEqual(a.settings["sounds"]["volume"], 26)
-        self.assertEqual(a.settings["mini_opacity"], 95)
+        self.assertEqual(a.settings_store.load()["backend"], "Windows 原生")
+        self.assertEqual(a.settings["mini_opacity"], 90)
 
     def test_conflict_reject_and_manager_rollback(self):
         a = self.gui
@@ -1343,6 +1355,53 @@ class TestUI(unittest.TestCase):
             sound.assert_called_once_with(a.settings, "异常提示音")
         self.assertEqual(checks, [True, False])
         self.assertIn("new", a.profile_cb.cget("values"))
+
+    def test_advanced_notice_and_session_choice(self):
+        app = self.gui
+        for _ in range(2):
+            self.assertTrue(app.start_btn.cget("text").startswith("启动"))
+            self.assertEqual(app.start_btn.cget("image")[0], str(app.icons["play"]))
+            self.assertTrue(app.emergency_btn.cget("text").startswith("紧急停止"))
+            self.assertEqual(app.pref_btn.cget("text"), "设置")
+            self.assertEqual(app.pref_btn.cget("image")[0], str(app.icons["settings"]))
+            app._view()
+
+        def inspect(skip):
+            dialog = next(w for w in self.root.winfo_children() if isinstance(w, ac.Preferences))
+            try:
+                tabs = next(w for w in dialog.winfo_children() if isinstance(w, ac.ttk.Notebook))
+                page = tabs.nametowidget(tabs.tabs()[1])
+                tabs.select(page)
+                self.root.update()
+                confirm = next(w for w in descendants(page)
+                               if isinstance(w, ac.ttk.Button) and w.cget("text") == "确认")
+                fields = next(w for w in descendants(page) if isinstance(w, ac.ttk.Notebook))
+                if skip:
+                    self.assertTrue(fields.winfo_viewable())
+                    self.assertFalse(confirm.winfo_viewable())
+                    return
+                self.assertTrue(confirm.winfo_viewable())
+                self.assertFalse(fields.winfo_viewable())
+                confirm.invoke()
+                self.root.update()
+                self.assertTrue(fields.winfo_viewable())
+                tabs.select(0)
+                self.root.update()
+                tabs.select(page)
+                self.root.update()
+                self.assertTrue(confirm.winfo_viewable())
+                check = next(w for w in descendants(page) if isinstance(w, ac.ttk.Checkbutton)
+                             and w.cget("text") == "本次运行不再提醒")
+                check.invoke()
+                confirm.invoke()
+                self.assertTrue(app.skip_advanced_notice)
+                self.assertNotIn("skip_advanced_notice", app.settings_store.load())
+            finally:
+                dialog.destroy()
+
+        for skip in (False, True):
+            self.root.after(150, inspect, skip)
+            app._preferences()
 
     def test_license_reader(self):
         from ui.preferences_ui import show_license
@@ -1397,13 +1456,13 @@ class TestUI(unittest.TestCase):
         self.assertEqual(saved["profiles"], a.profiles)
         self.assertEqual(saved["settings"], a._settings())
         start = a.backups.last_backup
-        self.assertEqual(ac.AUTO_BACKUP_INTERVAL_SECONDS, 1800)
+        self.assertEqual(ac.AUTO_BACKUP_INTERVAL_SECONDS, 3600)
         with patch("time.monotonic", return_value=start + 1799) as clock:
             a._auto_backup()
             self.assertEqual(a.backups.scan()[0], files)
             a._save_backup()
-            self.assertEqual(a.backups.last_backup, start + 1799)
-            clock.return_value += 1799
+            self.assertEqual(a.backups.last_backup, start)
+            clock.return_value = start + 3599
             a._auto_backup()
             self.assertEqual(len(a.backups.scan()[0]), 2)
             a.loop_var.set("19")
@@ -1413,7 +1472,7 @@ class TestUI(unittest.TestCase):
             files, _ = a.backups.scan()
             self.assertEqual(len(files), 3)
             self.assertEqual(a.backups.read(files[0])["profiles"]["A"]["loop_count"], 19)
-            clock.return_value += 3601
+            clock.return_value += ac.AUTO_BACKUP_INTERVAL_SECONDS + 1
             a.loop_var.set("")
             a._auto_backup()
             a._auto_backup()
@@ -1440,7 +1499,7 @@ class TestUI(unittest.TestCase):
     def test_auto_failure_throttled_and_success_reschedules(self):
         a = self.gui
         start = a.backups.last_backup
-        with patch("time.monotonic", return_value=start + 1800) as clock:
+        with patch("time.monotonic", return_value=start + ac.AUTO_BACKUP_INTERVAL_SECONDS) as clock:
             with patch.object(a.backups, "save", side_effect=PermissionError) as save:
                 with self.assertLogs(level="WARNING"):
                     a._auto_backup()
@@ -1608,7 +1667,7 @@ class TestUI(unittest.TestCase):
             a.backups.import_backup(path, a.validate_import)
         self.assertEqual(a.backups.scan()[0], [old])
 
-    def test_backup_cleanup_and_restore_confirmations(self):
+    def test_backup_retention_and_restore_confirmations(self):
         a = self.gui
         old = a.backups.scan()[0][0]
         a._save_backup()
@@ -1619,11 +1678,9 @@ class TestUI(unittest.TestCase):
         def inspect():
             dlg = next(w for w in self.root.winfo_children() if isinstance(w, ac.BackupDialog))
             try:
-                with patch.object(dlg, "_confirm", side_effect=[False, True, False, True]):
-                    dlg.cleanup()
+                with patch.object(dlg, "_confirm", side_effect=[False, True]):
                     results.append(old.exists())
-                    dlg.cleanup()
-                    results.append(old.exists())
+                    results.append(hasattr(dlg, "clean_btn"))
                     dlg.tree.selection_set(dlg.tree.get_children()[0])
                     results.append(dlg.validate())
                     results.append(dlg.validate())

@@ -22,10 +22,9 @@ from core import windows_input as win
 from core.runner import End, Halt, Runner, Task, visible
 from ui.backup_dialog import BackupDialog
 from core import target_window
-from core.clicker import deliver
+from core.clicker import covered, deliver
 from core.session_events import SessionEvents
 from core.plans import make_steps, stop_rules
-from ui.sequence import SequenceDialog
 from ui.point_editor import PointForm, MarkerForm, Form, Overlay, fmt, seconds, reorder
 from ui.title_pin import TitlePin
 from core.storage import point, read_count, limits, ACTIONS, Backups
@@ -82,6 +81,7 @@ class AutoClickerApp:
     def __init__(self, root, folder=BASE_DIR, hotkeys=win.Hotkeys, action=click):
         self.root = root
         self.mini = None
+        self.skip_advanced_notice = False
         self.next_desktop = 0
         self.last_message = ("已停止", "#475569")
         self.dark = False
@@ -90,15 +90,13 @@ class AutoClickerApp:
         self.root.title(f"连点器  v{VERSION}")
         self.root.report_callback_exception = self._error
         self.runner = Runner(action, win.monitors)
+        self.runner.covered = covered
+        self.key_warning = ""
         self.closing = self.minimized = self.modal = False
         self.revision = None
         self.poll_id = None
         self.ignore_before = 0
         self.panic_until = 0
-        self.sequence_active = False
-        self.sequence_confirming = False
-        self.sequence_rows = []
-        self.sequence_repeats = "1"
         self.record_error = None
         self.current = ""
         self.mode = "fixed"
@@ -187,11 +185,6 @@ class AutoClickerApp:
             notify(getattr(self, "settings", settings), "异常提示音")
             raise
 
-    def _sequence(self):
-        if self._can_edit_points() and not self.runner.busy and not self.modal and self._commit():
-            self._hide()
-            self._dialog(SequenceDialog, self)
-
     def _manage(self):
         if self.settings["view"] == "简洁" or self.runner.busy or not self._commit():
             return
@@ -264,10 +257,15 @@ class AutoClickerApp:
             height += self.progress_row.winfo_reqheight()
         return height
 
+    def _size_status_space(self):
+        beside_buttons = self.status_label.pack_info()["side"] == "left"
+        self.status_space.configure(height=self.status_measure.winfo_reqheight() if beside_buttons else 1)
+
     def _resize(self, table_size=None):
         root = self.root
         for spacer in self.header_heights:
             spacer.configure(height=self.btn_new.winfo_reqheight())
+        self._size_status_space()
         root.update_idletasks()
         bounds = win.frame_rect(root)
         area = win.work_area(bounds)
@@ -440,6 +438,8 @@ class AutoClickerApp:
             self.cursor_label.config(text="无法读取坐标")
         except tk.TclError:
             logging.warning("坐标标签刷新失败", exc_info=True)
+        if not self.runner.busy and self._point_preview_offset() != self.point_preview_offset:
+            self._points(self._selected())
         self._check_size()
         if self.dark != dark_mode(self.settings["theme"]):
             appearance(self)
@@ -574,10 +574,21 @@ class AutoClickerApp:
             b.pack(side=side, padx=3)
             return b
 
+        self.upper_buttons = []
+
+        def upper_button(parent, text, command):
+            slot = ttk.Frame(parent)
+            slot.pack(side="right", padx=3)
+            slot.pack_propagate(False)
+            control = ttk.Button(slot, text=text, command=command, width=-1)
+            control.pack(fill="both", expand=True)
+            self.upper_buttons.append(control)
+            return control
+
         tools = line(main)
         self.view_btn = button(tools, "简洁模式", self._view, 10)
         self.mini_btn = button(tools, "迷你窗", self._collapse, 10)
-        self.pref_btn = button(tools, "设置", self._preferences, 10, "right")
+        self.pref_btn = upper_button(tools, "设置", self._preferences)
         self.cursor_label = ttk.Label(tools, width=32, anchor="e", style="Muted.TLabel")
         self.cursor_label.pack(side="right", padx=8)
         row = line(main)
@@ -588,8 +599,8 @@ class AutoClickerApp:
         self.mode_follow_rb = ttk.Radiobutton(row, text="跟随鼠标", value="follow",
                                              variable=self.mode_var, command=self._change_mode)
         self.mode_follow_rb.pack(side="left", padx=6)
-        button(row, "备份管理", self._restore_backup, 10, "right")
-        button(row, "保存备份", self._save_backup, 10, "right")
+        self.backup_btn = upper_button(row, "备份管理", self._restore_backup)
+        self.save_backup_btn = upper_button(row, "保存备份", self._save_backup)
         ttk.Label(row, text="方案循环次数").pack(side="left", padx=(14, 4))
         self.loop_spin = ttk.Spinbox(row, from_=0, to=MAX_LOOP, textvariable=self.loop_var, width=7)
         self.loop_spin.pack(side="left")
@@ -602,9 +613,8 @@ class AutoClickerApp:
         ttk.Label(row, text="方案热键", style="Muted.TLabel").pack(side="left", padx=(5, 4))
         self.shortcut = ttk.Label(row, style="Accent.TLabel", anchor="center", width=16)
         self.shortcut.pack(side="left", padx=(0, 6))
-        self.btn_new = button(row, "新建方案", self._new_profile, 10)
-        self.manage_btn = button(row, "方案管理", self._manage, 10)
-        self.sequence_btn = button(row, "任务列表", self._sequence, 9)
+        self.manage_btn = upper_button(row, "方案管理", self._manage)
+        self.btn_new = upper_button(row, "新建方案", self._new_profile)
         self.points_frame = ttk.LabelFrame(main, padding=8)
         self.points_frame.pack(fill="both", expand=True, pady=(0, 8))
         self.follow_panel = ttk.Frame(self.points_frame)
@@ -717,20 +727,24 @@ class AutoClickerApp:
         self.progress_label.pack(side="left")
         self.progress = ttk.Progressbar(self.progress_row, maximum=100)
         self.progress.pack(side="left", fill="x", expand=True)
-        row = self.run_controls = line(main, 9)
-        self.start_btn = button(row, "开始", self._toggle, 20)
-        self.status_label = ttk.Label(row, text="已停止", foreground="#475569", width=1, wraplength=490)
-        self.status_label.pack(side="left", padx=8, fill="x", expand=True)
-        self.footer_hint = ttk.Label(main, style="Accent.TLabel", padding=(3, 3))
-        self.footer_hint.pack(anchor="w")
+        row = self.run_controls = line(main, 0)
+        self.start_btn = button(row, "启动", self._toggle, 14, "right")
+        self.emergency_btn = button(row, "紧急停止", self._emergency, 14, "right")
+        self.status_label = ttk.Label(row, text="已停止", foreground="#475569", anchor="w", width=1, wraplength=490)
+        self.status_label.pack(before=self.start_btn, side="left", padx=8, fill="x", expand=True)
+        self.status_label.bind("<Configure>", lambda e: self.status_label.configure(wraplength=max(180, e.width)))
+        # Keep room for two status lines so a protection wait does not resize the window.
+        self.status_measure = ttk.Label(row, text="等待\n等待")
+        self.status_space = ttk.Frame(row, width=1)
+        self.status_space.pack(before=self.status_label, side="left")
         # Keep the two rows above the table at button height in either view.
         self.header_heights = [ttk.Frame(row, width=1) for row in (self.mode_row, self.profile_row)]
         self.advanced = []
         for parent, hidden in (
                 (main, self.parameter_rows),
                 (tools, (self.cursor_label,)),
-                (self.mode_row, self.mode_row.pack_slaves()[2:4]),
-                (self.profile_row, self.profile_row.pack_slaves()[3:]),
+                (self.mode_row, (self.backup_btn.master, self.save_backup_btn.master)),
+                (self.profile_row, (self.btn_new.master, self.manage_btn.master)),
                 (self.fixed_container, (self.point_hint, self.point_tools))):
             order = parent.pack_slaves()
             for index, widget in enumerate(order):
@@ -744,9 +758,11 @@ class AutoClickerApp:
         add_hints(main)
         for widget, text in [
             (self.manage_btn, "搜索、分组、收藏、排序和导入导出方案"),
-            (self.pref_btn, "主题、快捷键和提示音"),
+            (self.pref_btn, "界面、快捷键、提示音和运行保护"),
+            (self.emergency_btn, "立即停止当前连点，倒计时和等待期间也可使用"),
+            (self.start_btn, "启动连点，运行时点击可停止"),
             (self.view_btn, "切换视图，所有运行条件持续生效"),
-            (self.shortcut, "按下方案热键只切换方案"),
+            (self.shortcut, "按下方案热键只切换方案。编辑方案请切换到高级模式。"),
             (self.interval_spin, "每次点击后暂停 0.05～9999 秒"),
             (self.loop_spin, "整张列表执行 0～99999 轮，限整数，0 表示无限"),
             (self.count_spin, "每轮在此点位执行 1～99999 次，限整数")]:
@@ -776,7 +792,8 @@ class AutoClickerApp:
                 if manual:
                     raise
         self.backups.save(profiles, settings, manual=manual)
-        self.retry_backup_at = 0
+        if not manual:
+            self.retry_backup_at = 0
 
     def _auto_backup(self):
         now = time.monotonic()
@@ -906,32 +923,54 @@ class AutoClickerApp:
         if not compact and self.mode == "fixed":
             self.point_hint.config(text=f"按 {capture} 采集点位，双击编辑点位参数，拖动排序，Ctrl / Shift 多选。")
         self.points_frame.config(text=title)
-        note = "    ·    方案仅可切换，编辑请用高级模式" if compact else ""
-        self.footer_hint.configure(text=f"紧急停止  {win.show_key(self.keys['panic_hotkey'])}{note}")
+        panic = win.show_key(self.keys["panic_hotkey"])
         running = self.runner.busy
         stopping = running and self.runner.event.is_set()
-        label = "正在停止…" if stopping else ("■ 停止连点" if running else "▶ 开始连点")
+        label = "正在停止…" if stopping else ("停止" if running else "启动")
         if self.settings["trigger"] == "按住" and not running:
             toggle = "按住 " + toggle
-        self.start_btn.config(text=f"{label} ({toggle})", width=max(20, len(toggle)+12), state="disabled" if stopping else "normal")
+        width = max(14, len(toggle) + 10, len(panic) + 10)
+        # Long shortcuts need the full row. Keep status messages readable above them.
+        side = "top" if width > 20 else "left"
+        if self.status_label.pack_info()["side"] != side:
+            self.status_label.pack_configure(side=side, expand=side == "left", pady=(0, 4) if side == "top" else 0)
+            self._size_status_space()
+        self.start_btn.configure(text=f"{label} ({toggle})", width=width, compound="left",
+                                 image=self.icons["stop" if running else "play"],
+                                 state="disabled" if stopping else "normal")
+        self.emergency_btn.configure(text=f"紧急停止 ({panic})", width=width,
+                                     image=self.icons["emergency"], compound="left",
+                                     state="normal" if running and not stopping else "disabled")
 
     def _points(self, selected=()):
         self.edit_selection = ()
         self.tree.delete(*self.tree.get_children())
         rows = self.profiles.get(self.current, {}).get("points", [])
+        dx, dy = self._point_preview_offset()
+        self.point_preview_offset = (dx, dy)
         for i, raw in enumerate(rows):
             p = point(raw)
             label = ACTIONS[p["button"]]
             if p["button"] == "hold":
                 label += f' {p["hold"]:g} 秒'
             delay = fmt(p["interval"]) + " 秒"
-            self.tree.insert("", "end", iid=str(i), values=(i+1, p["x"], p["y"], label, p["count"], delay),
+            self.tree.insert("", "end", iid=str(i), values=(i+1, p["x"] + dx, p["y"] + dy, label, p["count"], delay),
                              tags=("alt",) if i % 2 else ())
         if selected:
             self.tree.selection_set([str(i) for i in selected])
             self.tree.see(str(selected[-1]))
         if self.overlay.windows:
             self._draw()
+
+    def _point_preview_offset(self):
+        if self.mode == "fixed" and self.settings["fixed_safety"]:
+            binding = self.targets.get(self.current)
+            if binding:
+                try:
+                    return binding.translate((0, 0))
+                except Halt:
+                    pass
+        return 0, 0
 
     def _selected(self):
         return sorted(int(item) for item in self.tree.selection())
@@ -1248,8 +1287,8 @@ class AutoClickerApp:
             def fields(d):
                 d.title_ = d.field("目标窗口", "", choices)
                 d.panel.winfo_children()[0].winfo_children()[1].config(width=48)
-                hint = ("仅点击目标窗口的内容区域。短暂轻微越界时不点击，\n明显或持续越界时停止。" if follow else
-                        "请先将点位对准目标窗口，点位会随窗口移动。")
+                hint = ("仅点击目标窗口的内容区域。越界时禁止点击，\n按「设置 → 高级」中的选项等待返回或超限停止。" if follow else
+                        "请先将点位对准目标窗口。安全模式下，运行中窗口移动会停止连点。")
                 ttk.Label(d.panel, text=hint + "\n目标窗口需保持在前台。重启后请重新绑定窗口。").pack(pady=8)
 
             def values(d):
@@ -1270,8 +1309,10 @@ class AutoClickerApp:
         if self._save_target():
             self.targets[self.current if self.mode == "fixed" else None] = binding
             self._hide()
+            if self.mode == "fixed":
+                self._points(self._selected())
             self._summary()
-            self._status("请切到目标窗口后使用开始/停止快捷键")
+            self._status("请切到目标窗口后使用启动/停止快捷键")
         else:
             data["origin"] = old
 
@@ -1281,7 +1322,7 @@ class AutoClickerApp:
             return
         prompt = "确定解除窗口绑定吗？"
         if self.mode == "fixed":
-            prompt += "固定点位将使用表格中的屏幕坐标。"
+            prompt += "固定点位将恢复绑定前保存的屏幕坐标。"
         if not self._dialog(messagebox.askyesno, "解除绑定", prompt):
             return
         old = data.pop("origin")
@@ -1357,10 +1398,10 @@ class AutoClickerApp:
             message = f"启动倒计时 {r.remaining:.1f} 秒" if r.remaining else "运行中"
             if r.waiting_for:
                 message = r.waiting_for
-            if r.paused.is_set():
-                message = r.resume_notice or "已暂停"
             if r.task.compat_click:
                 message = "兼容点击 · " + message
+            if not r.waiting_for:
+                message = self.key_warning or r.notice or message
             self._status(message, "#087257")
             self._labels()
 
@@ -1383,25 +1424,29 @@ class AutoClickerApp:
         return {name: keys[name] for name in ("panic_hotkey", "f4_hotkey")}
 
     def _active_keys(self, keys):
-        if self.sequence_active and not self.minimized:
-            active = self._mini_keys(keys)
-            if keys.get("pause_hotkey"):
-                active["pause_hotkey"] = keys["pause_hotkey"]
-            return active
         if self.modal or self.minimized:
             return {"panic_hotkey": keys["panic_hotkey"]}
         if self.mini:
             return self._mini_keys(keys)
         active = self._all_keys(keys)
-        active.pop("pause_hotkey", None)
         if not self._can_edit_points():
             active.pop("f2_hotkey")
         return active
 
     def _bind(self):
+        active = self._active_keys(self.keys)
+        self.key_warning = ""
         try:
             win.check_keys(self._all_keys(self.keys))
-            self.revision = self.hotkeys.configure(self._active_keys(self.keys))
+            try:
+                self.revision = self.hotkeys.configure(active)
+            except ValueError as exc:
+                if "f4_hotkey" not in active or len(active) <= 2:
+                    raise
+                self.revision = self.hotkeys.configure(self._mini_keys(active))
+                self.key_warning = "部分热键冲突，仅启停和紧急键可用"
+                logging.warning("可选热键注册失败：%s", exc)
+                self._status(self.key_warning, "red")
             self.ready = True
         except (ValueError, RuntimeError) as exc:
             reason = ("热键服务无响应，连点已停止" if isinstance(exc, RuntimeError)
@@ -1425,7 +1470,6 @@ class AutoClickerApp:
         dialog = tk.Toplevel(parent)
         dialog.withdraw()
         title = (f"热键 · {action[7:]}" if action.startswith("switch:")
-                 else "快捷键 · 任务列表暂停/继续" if action == "pause_hotkey"
                  else f"快捷键 · {KEY_LABELS[action]}")
         dialog.title(title)
         dialog.transient(parent)
@@ -1492,6 +1536,13 @@ class AutoClickerApp:
             if not choice:
                 reject()
                 return
+            system_keys = {"ctrl+shift+esc", "ctrl+esc", "ctrl+alt+delete", "alt+tab",
+                           "alt+shift+tab", "alt+esc", "alt+space", "alt+f4", "ctrl+space", "f12"}
+            if choice in system_keys or win.key_code(choice)[0] & win.MODS["win"]:
+                if not messagebox.askyesno("系统快捷键冲突",
+                        f"{win.show_key(choice)} 可能被 Windows 占用或影响系统操作。仍要尝试注册吗？",
+                        parent=dialog, default="no"):
+                    return
             try:
                 self.hotkeys.configure({"panic_hotkey": self.keys["panic_hotkey"], action: choice})
             except (ValueError, RuntimeError) as exc:
@@ -1532,6 +1583,26 @@ class AutoClickerApp:
             self.minimized = False
             self._bind()
 
+    @staticmethod
+    def _check_corner(xy, label):
+        if pyautogui.FAILSAFE and tuple(xy) in pyautogui.FAILSAFE_POINTS:
+            raise Halt(f"{label}位于屏幕保护角落，请调整点位后启动")
+
+    @staticmethod
+    def _fixed_guards(coords, bound):
+        windows = {}
+        guards = []
+        for index, xy in enumerate(coords, 1):
+            hwnd = bound.hwnd if bound else win.window_at(xy)
+            if not hwnd or target_window.pid(hwnd) == os.getpid():
+                raise Halt(f"第 {index} 个点位无法确认目标窗口，请核对坐标和遮挡")
+            if hwnd not in windows:
+                windows[hwnd] = bound or target_window.Target(hwnd, "")
+            guards.append(target_window.FixedPointGuard(windows[hwnd], xy, index))
+        for guard in guards:
+            guard.check(guard.xy)
+        return tuple(guards)
+
     def _toggle(self, held=False, when=None):
         if self.runner.busy:
             self.runner.stop()
@@ -1556,9 +1627,12 @@ class AutoClickerApp:
             if self.mini and not self.mini.place_clear():
                 raise Halt("迷你窗遮挡点位，请展开后启动")
             steps = make_steps(target) if self.mode == "fixed" else ()
-            for i, step in enumerate(steps, 1):
-                if not visible(self._absolute(step.xy), layout):
+            coords = tuple(self._absolute(step.xy) for step in steps)
+            for i, xy in enumerate(coords, 1):
+                self._check_corner(xy, f"第 {i} 个点位")
+                if not visible(xy, layout):
                     raise Halt(f"第 {i} 个点位已超出屏幕，未启动")
+            fixed_guards = self._fixed_guards(coords, guard) if coords and self.settings["fixed_safety"] else ()
             rules = stop_rules(target)
         except (Halt, ValueError) as exc:
             self._status(str(exc), "red")
@@ -1592,9 +1666,16 @@ class AutoClickerApp:
                 return not win.user.GetAsyncKeyState(vk) & 0x8000
         if compat:
             self.run_name = "跟随鼠标 · 兼容点击"
+        start_keys = win.shortcut_pressed(self.keys["f4_hotkey"]) if when is not None else None
+        safeguards = protection(self.settings)
+        if fixed_guards:
+            safeguards["stop_on_move"] = True
         if self.runner.start(Task(steps, layout=layout, guard=guard, released=release,
+                                  fixed_guards=fixed_guards,
+                                  mouse_buttons=target_window.check_mouse_buttons if fixed_guards else None,
+                                  start_keys_down=start_keys,
                                   compat_click=compat, native=self.settings["backend"] == "Windows 原生",
-                                  **protection(self.settings), **config, **rules)):
+                                  **safeguards, **config, **rules)):
             if when is not None:
                 self.runner.started_at = when
             if self.mode == "fixed":
@@ -1623,15 +1704,10 @@ class AutoClickerApp:
                 if action == "panic_hotkey":
                     if self.record_error:
                         self.record_error("该组合键已用于紧急停止")
-                    self.runner.stop("已紧急停止", End.EMERGENCY)
                     self.ignore_before = max(self.ignore_before, when + 0.35)
-                    self._status("已紧急停止", "red")
+                    if self.runner.busy and when >= self.runner.started_at and not self.runner.result:
+                        self.runner.stop("已紧急停止", End.EMERGENCY)
                 elif revision == self.revision and action in self._active_keys(self.keys):
-                    if action == "pause_hotkey":
-                        if (self.runner.busy and when >= self.runner.started_at
-                                and time.monotonic() - when < .5 and not self.sequence_confirming):
-                            self.runner.toggle_pause()
-                        continue
                     if action == "f4_hotkey" and self.runner.busy:
                         if when < self.runner.started_at:
                             continue
@@ -1660,17 +1736,11 @@ class AutoClickerApp:
                     self._status(str(exc), "red")
             done = self.runner.finish()
             if done:
-                was_sequence = self.sequence_active
-                if was_sequence:
-                    self.sequence_active = False
-                    self.runner.excluded_window = None
-                    self._bind()
-                else:
-                    self._editing(True)
+                self._editing(True)
                 self._statistics()
                 sound = self.runner.kind.sound
-                if self.runner.kind is End.COMPLETE and was_sequence:
-                    done = "任务列表已执行完成"
+                if self.runner.notice:
+                    done += " · " + self.runner.notice
                 notify(self.settings, sound)
                 self._status(done, "red" if sound == "异常提示音" else "#225c96")
             self._desktop()

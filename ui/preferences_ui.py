@@ -109,15 +109,13 @@ def preference_locks(app):
     """Return the unavailable settings and their reasons for the current view."""
     locks = {}
     if not app._can_edit_points():
-        locks["f2_hotkey"] = "请在主窗口切换到高级模式，并选择「固定点位」。"
+        locks["f2_hotkey"] = "请展开主窗口，切到高级模式下的「固定点位」。"
     if app.mode != "fixed":
-        for name in ("stop_on_move", "move_px"):
-            locks[name] = "请切换到固定点位模式后设置。"
+        for name in ("fixed_safety", "stop_on_move", "move_px"):
+            locks[name] = "仅在「固定点位」模式下可调整。"
     else:
-        for name in ("edge_px", "edge_ms"):
-            locks[name] = "请切换到跟随鼠标模式后设置。"
-    if not app._can_edit_points():
-        locks["pause_hotkey"] = "请在高级模式的固定点位主窗口设置任务列表暂停键。"
+        for name in ("edge_px", "edge_ms", "wait_return"):
+            locks[name] = "仅在「跟随鼠标」模式下可调整。"
     if app.mini:
         locks["minimize"] = "展开主窗口后可设置最小化行为。"
     else:
@@ -131,17 +129,42 @@ class Preferences(tk.Toplevel):
         self.withdraw()
         self.attributes("-alpha", 0)
         self.title("设置")
+        self.configure(background=app.root.cget("background"))
         self.transient(parent)
         self.resizable(False, False)
         tabs = ttk.Notebook(self)
-        tabs.pack(padx=12, pady=12)
-        general, audio, shortcuts, about = [ttk.Frame(tabs, padding=16) for _ in range(4)]
-        for tab, label in zip((general, shortcuts, audio, about), ("常规", "快捷键", "提示音", "关于")):
+        tabs.pack(padx=10, pady=(10, 5))
+        general, advanced, about = [ttk.Frame(tabs, padding=8) for _ in range(3)]
+        for tab, label in ((general, "常规"), (advanced, "高级"), (about, "关于")):
             tabs.add(tab, text=label)
-        safety = ttk.Frame(tabs, padding=16)
-        tabs.insert(about, safety, text="运行保护")
+
+        def group(page, label):
+            section = ttk.LabelFrame(page, text=label, padding=(8, 4))
+            section.pack(fill="x", pady=(0, 5))
+            return section
+
+        def note(section, message):
+            ttk.Label(section, text=message, style="Muted.TLabel",
+                      justify="left").pack(anchor="w", pady=(1, 3))
+
+        window = group(general, "界面与窗口")
+        shortcuts = group(general, "快捷键")
+        audio = group(general, "提示音")
+        advanced_fields = ttk.Frame(advanced)
+        advanced_fields.grid(sticky="nsew")
+        ordinary = group(advanced_fields, "普通点击")
+        input_safety = group(advanced_fields, "输入与未绑定窗口")
+        protection_tabs = ttk.Notebook(advanced_fields)
+        protection_tabs.pack(fill="both", expand=True)
+        fixed, bound, follow = [ttk.Frame(protection_tabs, padding=8) for _ in range(3)]
+        for page, label in ((fixed, "固定点位"), (bound, "绑定窗口"), (follow, "绑定跟随鼠标")):
+            protection_tabs.add(page, text=label)
+        if app.mode == "follow":
+            protection_tabs.select(follow)
+        number_pages = {}
         locks = preference_locks(app)
         keys = app.keys.copy()
+        fields = {}
 
         def apply_lock(row, key):
             if key not in locks:
@@ -149,6 +172,19 @@ class Preferences(tk.Toplevel):
             for widget in row.winfo_children():
                 widget.state(["disabled"])
                 hint(widget, locks[key])
+
+        def choices(section, label, key, values):
+            row = ttk.Frame(section)
+            row.pack(fill="x", pady=2)
+            ttk.Label(row, text=label, width=12).pack(side="left")
+            fields[key] = tk.StringVar(value=app.settings[key])
+            for value in values:
+                ttk.Radiobutton(row, text=value, variable=fields[key], value=value).pack(side="left", padx=(0, 8))
+            apply_lock(row, key)
+
+        choices(window, "主题", "theme", ("跟随系统", "浅色", "深色"))
+        choices(window, "最小化时", "minimize", ("保留任务栏图标", "最小化到托盘"))
+        choices(shortcuts, "启停方式", "trigger", ("切换", "按住"))
 
         self.key_buttons = {}
 
@@ -163,98 +199,91 @@ class Preferences(tk.Toplevel):
 
         for action, label in KEY_LABELS.items():
             row = ttk.Frame(shortcuts)
-            row.pack(fill="x", pady=5)
-            ttk.Label(row, text=label, width=13).pack(side="left")
+            row.pack(fill="x", pady=2)
+            ttk.Label(row, text=label, width=12).pack(side="left")
             button = ttk.Button(row, text=show_key(keys[action]), command=lambda k=action: change(k))
             button.pack(side="left", fill="x", expand=True)
             self.key_buttons[action] = button
             apply_lock(row, action)
-        if "f2_hotkey" not in locks:
-            ttk.Label(shortcuts, text="方案热键请在「方案管理」中设置。",
-                      style="Muted.TLabel").pack(anchor="w", pady=(8, 0))
-        pause_row = ttk.Frame(shortcuts)
-        pause_row.pack(fill="x", pady=4)
-        ttk.Label(pause_row, text="列表暂停/继续", width=13).pack(side="left")
+        note(shortcuts, "按住模式仅支持单键。方案热键在「方案管理」中设置。")
 
-        def pause_key(clear=False):
-            if "pause_hotkey" in locks:
-                return
-            key = "" if clear else app._record("pause_hotkey", self, app._all_keys(keys))
-            if key is not None:
-                if key:
-                    keys["pause_hotkey"] = key
-                else:
-                    keys.pop("pause_hotkey", None)
-                self.pause_key_btn.configure(text=show_key(key) or "未设置")
-                dirty()
+        choices(ordinary, "发送方式", "backend", ("PyAutoGUI", "Windows 原生"))
+        note(ordinary, "默认使用 PyAutoGUI。点击异常时可尝试 Windows 原生。")
+        note(ordinary, "绑定跟随鼠标的发送方式由「兼容点击」控制。")
 
-        self.pause_key_btn = ttk.Button(pause_row, text=show_key(keys.get("pause_hotkey", "")) or "未设置",
-                                        command=pause_key)
-        self.pause_key_btn.pack(side="left", fill="x", expand=True)
-        ttk.Button(pause_row, text="清除", width=6, command=lambda: pause_key(True)).pack(side="left", padx=(5, 0))
-        apply_lock(pause_row, "pause_hotkey")
-        fields = {}
         self.protection_fields = {}
-        for key, label in (("stop_on_focus", "未绑定时，前台窗口变化即停止"),
-                           ("stop_on_move", "固定点位间隔中，鼠标偏移超限即停止")):
-            row = ttk.Frame(safety)
-            row.pack(fill="x", pady=4)
-            fields[key] = tk.BooleanVar(value=app.settings[key])
-            ttk.Checkbutton(row, text=label, variable=fields[key]).pack(side="left")
+
+        def toggle(section, key, label):
+            row = ttk.Frame(section)
+            row.pack(fill="x", pady=1)
+            fields[key] = self.protection_fields[key] = tk.BooleanVar(value=app.settings[key])
+            box = ttk.Checkbutton(row, text=label, variable=fields[key])
+            box.pack(side="left")
             apply_lock(row, key)
-            self.protection_fields[key] = fields[key]
-        for key, (label, low, high) in PROTECTION_RANGES.items():
-            if key == "edge_px":
-                ttk.Separator(safety).pack(fill="x", pady=6)
-                ttk.Label(safety, text="绑定窗口 · 跟随鼠标", style="Accent.TLabel").pack(anchor="w")
-            row = ttk.Frame(safety)
-            row.pack(fill="x", pady=4)
-            fields[key] = tk.StringVar(value=str(app.settings[key]))
-            self.protection_fields[key] = fields[key]
+            return box
+
+        def number(section, key, *, switch=None, enabled_when=True):
+            label, low, high = PROTECTION_RANGES[key]
+            if section.master is protection_tabs:
+                number_pages[key] = section
+            row = ttk.Frame(section)
+            row.pack(fill="x", pady=2)
+            fields[key] = self.protection_fields[key] = tk.StringVar(value=str(app.settings[key]))
             ttk.Label(row, text=label, width=17).pack(side="left")
             box = ttk.Spinbox(row, textvariable=fields[key], from_=low, to=high, width=7)
             box.pack(side="left")
-            unit = "毫秒" if key == "edge_ms" else "像素"
-            ttk.Label(row, text=f"{unit}（{low}～{high}）").pack(side="left", padx=6)
+            unit = "秒" if key == "modifier_seconds" else ("毫秒" if key.endswith("_ms") else "像素")
+            ttk.Label(row, text=f"{unit}（{low}～{high}）").pack(side="left", padx=(6, 0))
             apply_lock(row, key)
-            if key == "move_px" and key not in locks:
-                def lock_radius(*_, control=box):
-                    control.state(["!disabled" if fields["stop_on_move"].get() else "disabled"])
-                fields["stop_on_move"].trace_add("write", lock_radius)
-                lock_radius()
-        ttk.Label(safety, text="越界立即禁止点击。距离或时间设为 0 时，越界即停。",
-                  wraplength=360, style="Muted.TLabel").pack(anchor="w", pady=5)
-        ttk.Label(safety, text="关闭保护后，鼠标可能被拉回或点到其他窗口。长按防拖拽和发送前定位校验始终生效。",
-                  wraplength=360, style="Muted.TLabel").pack(anchor="w")
-        for label, key, choices in [("主题", "theme", ("跟随系统", "浅色", "深色")),
-                                    ("最小化时", "minimize", ("保留任务栏图标", "最小化到托盘")),
-                                    ("普通点击", "backend", ("PyAutoGUI", "Windows 原生")),
-                                    ("开始/停止", "trigger", ("切换", "按住"))]:
-            row = ttk.Frame(general)
-            row.pack(fill="x", pady=5)
-            ttk.Label(row, text=label, width=12).pack(side="left")
-            fields[key] = tk.StringVar(value=app.settings[key])
-            for value in choices:
-                ttk.Radiobutton(row, text=value, variable=fields[key], value=value).pack(side="left", padx=6)
-            apply_lock(row, key)
-        ttk.Label(general, text="按住模式仅支持单键，松开即停止。也可使用主界面按钮。", style="Muted.TLabel").pack(pady=6)
+            if switch and key not in locks:
+                def lock_value(*_):
+                    box.state(["!disabled" if fields[switch].get() == enabled_when else "disabled"])
+                fields[switch].trace_add("write", lock_value)
+                lock_value()
+            return box
+
+        number(input_safety, "modifier_seconds")
+        toggle(input_safety, "stop_on_focus", "未绑定时启用失焦保护")
+        number(input_safety, "focus_ms", switch="stop_on_focus")
+        note(input_safety, "窗口失焦时，等待 0 毫秒会立即停止。关闭保护可能点到其他窗口。")
+
+        note(input_safety, "保护等待不计入运行时长。")
+        toggle(fixed, "fixed_safety", "固定点位安全模式")
+        legacy_move = toggle(fixed, "stop_on_move", "关闭安全模式时仍检查鼠标偏移")
+        move_limit = number(fixed, "move_px")
+        if "fixed_safety" not in locks:
+            def update_move_controls(*_):
+                safety = fields["fixed_safety"].get()
+                legacy_move.state(["disabled" if safety else "!disabled"])
+                move_limit.state(["!disabled" if safety or fields["stop_on_move"].get() else "disabled"])
+            for key in ("fixed_safety", "stop_on_move"):
+                fields[key].trace_add("write", update_move_controls)
+            update_move_controls()
+        note(fixed, "从点位表核对坐标，按启动即确认。安全模式下按住鼠标键会等待松开。")
+        note(fixed, "检查偏移时，超限即停止。")
+        for key in ("bound_focus_ms", "cover_ms", "move_ms"):
+            number(bound, key)
+        toggle(follow, "wait_return", "越界后一直等待返回")
+        for key in ("edge_px", "edge_ms"):
+            number(follow, key, switch="wait_return", enabled_when=False)
+        note(follow, "限时模式下，距离或时间为 0 时越界即停。")
 
         def slider(tab, label, initial, minimum=0, key=None):
             row = ttk.Frame(tab)
-            row.pack(fill="x", pady=4)
-            ttk.Label(row, text=label, width=13).pack(side="left")
+            row.pack(fill="x", pady=2)
+            ttk.Label(row, text=label, width=12).pack(side="left")
             value = integer_slider(row, label, initial, minimum, 100)
             if key:
                 apply_lock(row, key)
             return value
 
-        self.opacity = slider(general, "迷你窗透明度", app.settings["mini_opacity"], MIN_OPACITY, "mini_opacity")
+        self.opacity = slider(window, "迷你窗透明度", app.settings["mini_opacity"], MIN_OPACITY, "mini_opacity")
         if app.mini:
             self.opacity.trace_add("write", lambda *_: parent.attributes("-alpha", self.opacity.get() / 100))
         sounds = app.settings["sounds"]
         self.muted = sounds["muted"]
         header = ttk.Frame(audio)
-        header.pack(fill="x", pady=(0, 8))
+        header.pack(fill="x")
         status = ttk.Label(header, style="Accent.TLabel")
         status.pack(side="left")
 
@@ -265,21 +294,21 @@ class Preferences(tk.Toplevel):
 
         self.mute_btn = ttk.Button(header, width=11, command=toggle_mute)
         self.mute_btn.pack(side="right")
-        ttk.Separator(audio).pack(fill="x", pady=(0, 6))
         controls = ttk.Frame(audio)
         controls.pack(fill="x")
         self.volume = slider(controls, "音效音量", sounds["volume"])
         self.switches = {}
-        for key, label, note in (("normal", "普通音效", "开始、停止、采集点位和完成"),
-                                  ("alert", "异常提示音", "异常停止或自动纠正输入")):
-            row = ttk.Frame(controls)
-            row.pack(fill="x", pady=6)
+        row = ttk.Frame(controls)
+        row.pack(fill="x", pady=2)
+        for key, label, description in (("normal", "普通音效", "启动、停止、采集点位和完成"),
+                                        ("alert", "异常提示音", "异常停止或自动纠正输入")):
             var = self.switches[key] = tk.BooleanVar(self, sounds[key])
-            ttk.Checkbutton(row, text=label, variable=var, width=13).pack(side="left")
-            ttk.Label(row, text=note, style="Muted.TLabel").pack(side="left", padx=6)
+            control = ttk.Checkbutton(row, text=label, variable=var)
+            control.pack(side="left", padx=(0, 22))
+            hint(control, description)
 
         def refresh_audio(*_):
-            self.mute_btn.configure(text="恢复音量" if self.muted else "全部静音")
+            self.mute_btn.configure(text="解除静音" if self.muted else "全部静音")
             if self.muted:
                 title = "已静音"
             elif not any(v.get() for v in self.switches.values()):
@@ -340,8 +369,6 @@ class Preferences(tk.Toplevel):
             sounds.update(muted=self.muted, volume=self.volume.get())
             values = {key: var.get() for key, var in fields.items() if key not in locks}
             values.update({key: value for key, value in keys.items() if key not in locks})
-            if "pause_hotkey" not in locks:
-                values["pause_hotkey"] = keys.get("pause_hotkey", "")
             if "mini_opacity" not in locks:
                 values["mini_opacity"] = self.opacity.get()
             return dict(values, sounds=sounds)
@@ -357,8 +384,8 @@ class Preferences(tk.Toplevel):
             values = snapshot()
             if values != baseline:
                 if values["trigger"] == "按住" and "+" in keys["f4_hotkey"]:
-                    validation.configure(text="按住模式的开始/停止快捷键须为单键")
-                    tabs.select(shortcuts)
+                    validation.configure(text="按住模式的启动/停止快捷键须为单键")
+                    tabs.select(general)
                     notify(app.settings, "异常提示音")
                     return
                 try:
@@ -368,15 +395,18 @@ class Preferences(tk.Toplevel):
                             continue
                         text = values[key].strip()
                         if not (text.isascii() and text.isdecimal() and len(text) <= 5 and low <= int(text) <= high):
-                            tabs.select(safety)
+                            tabs.select(advanced)
+                            if key in number_pages:
+                                protection_tabs.select(number_pages[key])
                             validation.configure(text=f"{label}须为 {low}～{high} 的整数")
                             return
                         normalized[key] = int(text)
                     app.apply_preferences(normalized)
+                    self.configure(background=app.root.cget("background"))
                 except (OSError, ValueError) as exc:
                     validation.configure(text=f"未应用，{exc}")
                     if keys != app.keys:
-                        tabs.select(shortcuts)
+                        tabs.select(general)
                     return
                 baseline = values
                 dirty()
@@ -391,4 +421,36 @@ class Preferences(tk.Toplevel):
         for var in (*fields.values(), *self.switches.values(), self.volume, self.opacity):
             var.trace_add("write", dirty)
         self.bind("<Escape>", lambda _: self.destroy())
+        notice = ttk.Frame(advanced, padding=16)
+        notice_card = ttk.Frame(notice, padding=20, borderwidth=1, relief="solid")
+        notice_card.place(relx=0.5, rely=0.5, anchor="center")
+        ttk.Label(notice_card, text="高级设置通常无需调整，遇到使用问题时再修改。",
+                  wraplength=300, justify="left").pack(anchor="w")
+        skip_notice = tk.BooleanVar(self, False)
+        ttk.Checkbutton(notice_card, text="本次运行不再提醒", variable=skip_notice).pack(
+            anchor="w", pady=(12, 8))
+
+        def acknowledge():
+            app.skip_advanced_notice = skip_notice.get()
+            notice.grid_remove()
+            advanced_fields.grid()
+            tabs.focus_set()
+
+        confirm = ttk.Button(notice_card, text="确认", command=acknowledge)
+        confirm.pack(anchor="e")
+        self.update_idletasks()
+        advanced.rowconfigure(0, weight=1, minsize=advanced_fields.winfo_reqheight())
+        advanced.columnconfigure(0, weight=1, minsize=advanced_fields.winfo_reqwidth())
+
+        def on_tab_change(_):
+            if tabs.select() != str(advanced):
+                if not app.skip_advanced_notice:
+                    advanced_fields.grid_remove()
+                    notice.grid(row=0, column=0, sticky="nsew")
+            elif not app.skip_advanced_notice and notice.winfo_manager():
+                skip_notice.set(False)
+                confirm.focus_set()
+
+        tabs.bind("<<NotebookTabChanged>>", on_tab_change)
+        on_tab_change(None)
         show_dialog(self, parent, beside=parent is app.mini)

@@ -28,14 +28,17 @@ def build(version):
     subprocess.run([sys.executable, "-m", "PyInstaller", "--windowed", "--onedir",
                     "--name", "AutoClicker", "--icon", str(ROOT / "AutoClicker.ico"),
                     "--add-data", f"{ROOT / 'AutoClicker.ico'};.", "--add-data", f"{ROOT / 'LICENSE'};.",
+                    "--exclude-module", "ui.sequence", "--exclude-module", "archive",
                     "--exclude-module", "PIL._avif", "--exclude-module", "PIL.AvifImagePlugin",
                     "--hidden-import", "pystray._win32", "--version-file", str(resource),
                     "--distpath", str(output), "--specpath", str(work),
                     "--workpath", str(work / "temp"), str(ROOT / "auto_clicker.py")],
                    cwd=ROOT, check=True)
     app = output / "AutoClicker"
-    for name in ("docs/使用说明.txt", "LICENSE", "README.md", "CHANGELOG.md"):
+    for name in ("docs/使用说明.txt", "LICENSE", "README.md"):
         shutil.copy2(ROOT / name, app)
+    # Ship the current release notes. The source changelog also documents retired features.
+    shutil.copy2(ROOT / "docs" / f"变更清单-v{version}.md", app / "CHANGELOG.md")
     for path in app.rglob("*"):
         if path.name.lower() in {"settings.json", "profiles.json", "backups"} or path.name.startswith("autoclicker.log"):
             raise ValueError(f"发现运行数据 {path.name}")

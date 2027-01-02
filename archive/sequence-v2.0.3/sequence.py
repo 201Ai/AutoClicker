@@ -113,6 +113,9 @@ class SequenceDialog(tk.Toplevel):
             repeats = positive(self.repeats.get())
             entries = sequence(self.rows, app.profiles, app.targets, win.monitors(),
                                app.settings["backend"] == "Windows 原生", protection(app.settings))
+            for entry in entries:
+                for index, step in enumerate(entry.task.points, 1):
+                    app._check_corner(step.xy, f"「{entry.name}」第 {index} 个点位")
             app.sequence_active = True
             if not app._bind() or time.monotonic() < app.panic_until:
                 raise Halt("请检查快捷键或稍后重试")
@@ -139,6 +142,8 @@ class SequenceDialog(tk.Toplevel):
         if runner.busy:
             self.pause_btn.configure(text="继续" if runner.paused.is_set() else "暂停")
             state = runner.resume_notice or ("暂停中" if runner.paused.is_set() else runner.waiting_for or "运行中")
+            if self.app.key_warning:
+                state += " · " + self.app.key_warning
             self.status.configure(text=f"{state} · {runner.stage} · 本项点击 {runner.count} 次")
             self.after(80, self.watch)
             return
@@ -147,7 +152,8 @@ class SequenceDialog(tk.Toplevel):
             widget.state(["!disabled"])
         self.pause_btn.configure(text="暂停", state="disabled")
         self.stop_btn.state(["disabled"])
-        self.status.configure(text="任务列表已执行完成" if runner.kind is End.COMPLETE else runner.reason or runner.result)
+        result = "任务列表已执行完成" if runner.kind is End.COMPLETE else runner.reason or runner.result
+        self.status.configure(text=result + (" · " + runner.notice if runner.notice else ""))
 
     def space(self, event):
         if self.running:

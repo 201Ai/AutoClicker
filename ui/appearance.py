@@ -1,5 +1,7 @@
 """Appearance and transient hints for the desktop UI."""
 from pathlib import Path
+from math import cos, pi, sin
+from PIL import Image, ImageDraw, ImageTk
 import logging
 import tkinter as tk
 from tkinter import ttk, simpledialog
@@ -7,6 +9,36 @@ from core import windows_input as win
 import winreg
 
 ICON = Path(__file__).resolve().parent.parent.joinpath("AutoClicker.ico")
+
+
+def button_icons(root, dark):
+    """Draw the shared button symbols independently of the system font."""
+    color = "#edf3fc" if dark else "#162334"
+    size = max(14, round(root.winfo_fpixels("11p")))
+    icons = {}
+    for name in ("play", "stop", "settings", "expand", "emergency"):
+        image = Image.new("RGBA", (64, 64))
+        draw = ImageDraw.Draw(image)
+        if name == "play":
+            draw.polygon([(16, 9), (51, 32), (16, 55)], fill=color)
+        elif name == "stop":
+            draw.rectangle((13, 13, 50, 50), fill=color)
+        elif name == "expand":
+            draw.rectangle((4, 11, 59, 22), fill=color)
+            draw.polygon([(19, 32), (45, 32), (32, 53)], fill=color)
+        elif name == "emergency":
+            draw.ellipse((4, 4, 59, 59), fill=color)
+            draw.rectangle((13, 27, 50, 36), fill=(0, 0, 0, 0))
+        elif name == "settings":
+            teeth = []
+            for tooth in range(8):
+                for offset, radius in ((-0.50, 23), (-0.28, 29), (0.28, 29), (0.50, 23)):
+                    angle = (tooth + offset) * pi / 4
+                    teeth.append((32 + radius * cos(angle), 32 + radius * sin(angle)))
+            draw.polygon(teeth, fill=color)
+            draw.ellipse((22, 22, 42, 42), fill=(0, 0, 0, 0))
+        icons[name] = ImageTk.PhotoImage(image.resize((size, size), Image.Resampling.LANCZOS), master=root)
+    return icons
 
 
 def dark_mode(theme):
@@ -66,6 +98,16 @@ def appearance(app):
     app.time_hint.configure(bg=field)
     if hasattr(app, "canvas"):
         app.canvas.configure(bg=paper)
+    if not hasattr(app, "_icons_by_theme"):
+        app._icons_by_theme = {theme: button_icons(root, theme) for theme in (False, True)}
+    app.icons = app._icons_by_theme[dark]
+    app.pref_btn.configure(image=app.icons["settings"], compound="left")
+    # Size the cells independently of their content so plain captions stay centered.
+    root.update_idletasks()
+    width = max(round(root.winfo_fpixels("0.8i")), *(button.winfo_reqwidth() for button in app.upper_buttons))
+    height = max(button.winfo_reqheight() for button in app.upper_buttons)
+    for button in app.upper_buttons:
+        button.master.configure(width=width, height=height)
     app._status(*app.last_message)
 
 
@@ -195,11 +237,10 @@ TIPS = {
     "保存备份": "保存所有方案和设置",
     "备份管理": "导入、导出、恢复或清理备份",
     "撤销": "撤销上一次点位修改",
-    "绑定窗口": "仅在目标窗口内点击，失焦时最多等待 1 秒",
+    "绑定窗口": "仅在目标窗口内点击，失焦等待时间可在「设置 → 高级」中调整",
     "应用到选中点位": "更新所选点位的按键方式、次数和点击后暂停",
     "清除热键": "立即移除所选方案的热键",
     "恢复所选备份": "替换全部方案和设置",
-    "清理旧备份": "清理过期、超量或不完整的备份",
     "设置分组": "可批量设置，留空取消分组",
     "删除方案": "同时删除方案内的所有点位",
     "导入方案": "同名方案可选择覆盖、保留两者或跳过",

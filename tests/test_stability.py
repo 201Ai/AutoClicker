@@ -251,7 +251,7 @@ class WindowTests(Files):
         self.root.deiconify()
         self.root.update()
         self.assertFalse(a.runner.busy)
-        self.assertIn("开始", a.start_btn.cget("text"))
+        self.assertIn("启动", a.start_btn.cget("text"))
 
     def test_invalid_input_and_exit(self):
         a = self.app
@@ -279,7 +279,12 @@ class WindowTests(Files):
     def test_rebind_failure_is_not_manual(self):
         a = self.app
         a._toggle()
-        a.hotkeys.configure.side_effect = [ValueError("模拟冲突"), 2]
+        a.hotkeys.configure.side_effect = [ValueError("可选键冲突"), 2]
+        self.assertTrue(a._bind())
+        self.assertEqual(set(a.hotkeys.configure.call_args.args[0]), {"f4_hotkey", "panic_hotkey"})
+        self.assertFalse(a.runner.event.is_set())
+        self.assertTrue(a.key_warning)
+        a.hotkeys.configure.side_effect = [ValueError("模拟冲突"), ValueError("核心键冲突"), 3]
         self.assertFalse(a._bind())
         a.runner.thread.join(1)
         self.assertIn("热键注册失败", a.runner.finish())

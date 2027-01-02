@@ -38,26 +38,27 @@ class Task:
     max_clicks: int = 0
     deadline: float = 0
     guard: object = None
+    fixed_guards: tuple = ()
+    mouse_buttons: object = None
     released: object = None
+    start_keys_down: object = None
+    modifier_seconds: int = PROTECTION_DEFAULTS["modifier_seconds"]
     compat_click: bool = False
     native: bool = False
     edge_px: int = FOLLOW_EDGE_PX
     edge_ms: int = FOLLOW_EDGE_MS
-    stop_on_move: bool = True
+    stop_on_move: bool = PROTECTION_DEFAULTS["stop_on_move"]
     move_px: int = PROTECTION_DEFAULTS["move_px"]
-    stop_on_focus: bool = True
+    stop_on_focus: bool = PROTECTION_DEFAULTS["stop_on_focus"]
+    focus_ms: int = PROTECTION_DEFAULTS["focus_ms"]
+    bound_focus_ms: int = PROTECTION_DEFAULTS["bound_focus_ms"]
+    cover_ms: int = PROTECTION_DEFAULTS["cover_ms"]
+    move_ms: int = PROTECTION_DEFAULTS["move_ms"]
+    wait_return: bool = False
 
-
-@dataclass(frozen=True)
-class Entry:
-    name: str
-    task: Task
-    seconds: float = 0
-    waiting: bool = False
-
-
-class ItemFinished(Exception):
-    """Time budget of a sequence item expired."""
+    @property
+    def edge_limit(self):
+        return None if self.wait_return else self.edge_px
 
 
 class End(Enum):
@@ -87,10 +88,11 @@ class Halt(Exception):
 
 class RetryBeforeSend(Halt):
     """Only validation before the first input event may request another attempt."""
-    def __init__(self, message, timeout=.5, *, moved=False):
+    def __init__(self, message, timeout=.5, *, moved=False, policy=None):
         super().__init__(message)
         self.timeout = timeout
         self.moved = moved
+        self.policy = policy
 
 
 class Runner:
@@ -98,50 +100,35 @@ class Runner:
         self.click, self.monitors, self.clock = click, monitors, clock
         self.thread = self.event = self.task = None
         self.excluded_window = None
+        self.covered = None
         self.reason = self.result = ""
         self.elapsed = self.remaining = self.count = self.cycles = self.index = 0
-        self.paused = threading.Event()
-        self.pause_ready = threading.Event()
-        self._reset_item()
+        self._reset_input()
         self.terminal = threading.Lock()
-        self.resume_notice = ""
         self.in_attempt = False
         self.kind = None
+        self.notice = ""
         self.started_at = 0
 
     @property
     def busy(self):
         return self.thread is not None
 
-    def start_sequence(self, entries, repeats):
-        entries = tuple(entries)
-        if any(entry.task.guard or entry.task.compat_click or
-               (entry.waiting and entry.seconds <= 0) or
-               (not entry.waiting and (not entry.task.points or
-                                       (not entry.task.loop_count and entry.seconds <= 0)))
-               for entry in entries):
-            raise ValueError("任务列表仅支持有执行条件的未绑定固定点位或等待")
-        if not entries or not 1 <= repeats <= 99999:
-            raise ValueError("请添加任务并填写正确的重复次数")
-        return self.start(entries[0].task, entries, repeats)
-
-    def start(self, task, entries=(), repeats=1):
+    def start(self, task):
         if self.busy:
             return False
         if task.compat_click and (task.points or not task.guard):
             raise Halt("兼容点击仅适用于已绑定窗口的跟随鼠标模式")
         self.started_at = time.monotonic()
         self.kind = None
-        self.paused.clear()
-        self.pause_ready.clear()
-        self.resume_notice = ""
-        self._reset_item()
+        self.notice = ""
+        self._reset_input()
         self.task = task
         self.event = threading.Event()
         self.reason = self.result = ""
         self.elapsed = self.count = self.cycles = self.index = 0
         self.remaining = task.delay
-        self.thread = threading.Thread(target=self._execute, args=(task, self.event, entries, repeats),
+        self.thread = threading.Thread(target=self._execute, args=(task, self.event),
                                        name="clicker", daemon=True)
         try:
             self.thread.start()
@@ -158,14 +145,6 @@ class Runner:
                 self.reason, self.kind = reason, kind
             self.event.set()
 
-    def toggle_pause(self):
-        if self.busy and not self.event.is_set() and not self.result:
-            self.resume_notice = ""
-            if self.paused.is_set():
-                self.paused.clear()
-            else:
-                self.paused.set()
-
     def _complete(self, message, kind):
         # Seal the result before the UI polls. A failed release must remain visible.
         with self.terminal:
@@ -175,12 +154,12 @@ class Runner:
                 self.kind = kind
             self.result = message
 
-    def _reset_item(self):
+    def _reset_input(self):
+        self.next_layout_check = 0
         self.check_input = self.outside_since = None
         self.holding = False
         self._clear_wait()
-        self.item_seconds = self.pause_time = self.hold = 0
-        self.stage = ""
+        self.hold = 0
 
     def finish(self):
         if not self.busy or self.thread.is_alive():
@@ -188,36 +167,13 @@ class Runner:
         self.thread.join()
         with self.terminal:
             self.thread = self.event = None
-        self._reset_item()
-        self.paused.clear()
-        self.pause_ready.clear()
-        self.resume_notice = ""
+        self._reset_input()
         self.remaining = 0
         return self.reason or self.result
 
-    def _execute(self, task, event, entries, repeats):
+    def _execute(self, task, event):
         try:
-            if entries:
-                for n in range(repeats):
-                    for i, entry in enumerate(entries, 1):
-                        if event.is_set():
-                            return
-                        self._reset_item()
-                        self.stage = f"第 {n+1}/{repeats} 次 · {i}/{len(entries)} · {entry.name}"
-                        self.task = entry.task
-                        self.item_seconds = entry.seconds
-                        self.remaining = self.task.delay
-                        self.elapsed = self.cycles = self.index = self.count = 0
-                        try:
-                            if entry.waiting:
-                                self._last = self.clock()
-                                self.wait(entry.seconds)
-                            else:
-                                self._loop(self.task, event)
-                        except ItemFinished:
-                            continue
-            else:
-                self._loop(task, event)
+            self._loop(task, event)
             self._complete("已完成", End.COMPLETE)
         except Halt as exc:
             text = str(exc)
@@ -228,10 +184,9 @@ class Runner:
 
     def _blocked(self, exc):
         now = self.clock()
-        if self.retry_until is None:
-            self.retry_until = now + exc.timeout
-        else:
-            self.retry_until = min(self.retry_until, now + exc.timeout)
+        timeout = getattr(self.task, exc.policy) / 1000 if exc.policy else exc.timeout
+        if self.retry_until is None or self.retry_error != str(exc):
+            self.retry_until = now + timeout
         if exc.moved:
             self.move_retries += 1
         if now >= self.retry_until or self.move_retries > 3 or self.holding:
@@ -239,36 +194,19 @@ class Runner:
         self.retry_error = str(exc)
         self.waiting_for = f"等待恢复 · {exc}"
 
-    def _pause(self, now):
-        self.pause_ready.set()
+    def _wait_shortcut(self, keys_down):
+        if not keys_down or not keys_down():
+            return
+        self.waiting_for = "等待松开快捷键…"
         try:
-            self._resume_when_safe(now)
-        finally:
-            self.pause_ready.clear()
-
-    def _resume_when_safe(self, now):
-        while True:
-            while self.paused.is_set():
-                if self.event.wait(.015):
+            while keys_down():
+                if self.event.wait(.01):
                     raise Halt("已停止")
                 if self.task.deadline and time.time() >= self.task.deadline:
                     raise Halt("已到今日停止时间", End.LIMIT)
-            if self.event.is_set():
-                raise Halt("已停止")
-            if self.task.deadline and time.time() >= self.task.deadline:
-                raise Halt("已到今日停止时间", End.LIMIT)
-            if self.monitors() != self.task.layout:
-                self.resume_notice = "显示器布局已变，请恢复后继续"
-            elif self.check_input and not self.check_input.can_resume():
-                self.resume_notice = "请切回原窗口后继续"
-            else:
-                break
-            self.paused.set()
-        if self.check_input:
-            self.check_input.xy = None
-        self.resume_notice = ""
-        self._last = self.clock()
-        self.pause_time += self._last - now
+            self.check_layout()
+        finally:
+            self.waiting_for = ""
 
     def _tick(self):
         while True:
@@ -283,53 +221,68 @@ class Runner:
 
     def _check(self):
         now = self.clock()
-        if not self.remaining:
+        if not self.remaining and not self.waiting_for and self.outside_since is None:
             self.elapsed += now - self._last
         self._last = now
         if self.event.is_set():
             raise Halt("已停止")
         if self.task.released and self.task.released():
-            raise Halt("已松开开始/停止快捷键", End.USER)
+            raise Halt("已松开启动/停止快捷键", End.USER)
+        self._limits()
+        if self.waiting_for and now >= self.next_layout_check:
+            self.check_layout()
+            self.next_layout_check = now + .25
         if self.retry_until is not None and now >= self.retry_until:
             raise Halt(self.retry_error)
+        if self.excluded_window and self.covered and not self.remaining and self.index:
+            if self.covered(self):
+                if self.task.guard:
+                    self.task.guard.position()
+                if self.check_input:
+                    self.check_input.xy = None
+                raise RetryBeforeSend("请移开遮挡点击位置的控制窗口", float("inf"))
+        if self.task.fixed_guards:
+            fixed = self.task.fixed_guards[max(0, self.index - 1)]
+            fixed.check(fixed.xy)
+            if self.check_input:
+                self.check_input()
+        if self.task.mouse_buttons:
+            self.task.mouse_buttons(self.holding)
         hit = None
         if self.task.guard:
-            try:
-                if self.remaining:
-                    self.task.guard.alive()
-                elif self.task.points:
+            if self.remaining:
+                self.task.guard.alive()
+            elif self.task.points:
+                self.task.guard.check_focus()
+            else:
+                if self.task.compat_click:
                     self.task.guard.check_focus()
+                    self.task.guard.check_capture()
+                hit = self.task.guard.follow_hit(self.task.edge_limit)
+                if hit is not None:
+                    if self.outside_since is not None:
+                        self.check_layout()
+                        self.waiting_for = ""
+                    self.outside_since = None
                 else:
-                    hit = self.task.guard.follow_hit(self.task.edge_px)
-                    if hit is not None:
-                        self.outside_since = None
-                    else:
-                        if self.outside_since is None:
-                            self.outside_since = now
-                        if now - self.outside_since >= self.task.edge_ms / 1000:
-                            raise Halt("鼠标持续越界，未及时返回绑定窗口内容区域")
-            except RetryBeforeSend:
-                self._limits()
-                raise
-        if not self.in_attempt:
-            self._clear_wait()
-        if self.paused.is_set() and not self.holding:
-            self._limits()
-            self._pause(now)
-        if self.check_input:
+                    if self.outside_since is None:
+                        self.outside_since = now
+                    self.waiting_for = "等待鼠标返回绑定窗口…"
+                    if not self.task.wait_return and now - self.outside_since >= self.task.edge_ms / 1000:
+                        raise Halt("鼠标持续越界，未及时返回绑定窗口内容区域")
+        if not self.task.fixed_guards and self.check_input:
             self.check_input()
-        self._limits()
-        if self.item_seconds and self.elapsed >= self.item_seconds:
-            raise ItemFinished
+        if not self.in_attempt and self.outside_since is None:
+            self._clear_wait()
         return hit
 
     def _limits(self):
         if self.task.deadline and time.time() >= self.task.deadline:
             raise Halt("已到今日停止时间", End.LIMIT)
-        if self.task.max_clicks and self.count >= self.task.max_clicks:
-            raise Halt("已达到设定的累计点击次数", End.LIMIT)
-        if self.task.duration and self.elapsed >= self.task.duration:
-            raise Halt("已达到设定的运行时间", End.LIMIT)
+        count_limit = self.task.max_clicks and self.count >= self.task.max_clicks
+        time_limit = self.task.duration and self.elapsed >= self.task.duration
+        if count_limit or time_limit:
+            raise Halt("已达到设定的累计点击次数" if count_limit else "已达到设定的运行时间", End.LIMIT)
 
     def _clear_wait(self):
         self.retry_until = self.retry_error = None
@@ -354,11 +307,7 @@ class Runner:
         # Check input even during long waits. Countdown allows switching to the target.
         end = self.clock() + seconds
         while (left := end - self.clock()) > 1e-7:
-            if self.holding and self.paused.is_set():
-                return
-            before = self.pause_time
             self._tick()
-            end += self.pause_time - before
             self.event.wait(min(left, .015))
             if countdown:
                 self.remaining = max(0, end - self.clock())
@@ -368,14 +317,14 @@ class Runner:
 
     def confirm(self, xy):
         """Re-check after moving and immediately before input."""
-        previous_pause = self.pause_time
         self._tick()
         if self.waiting_for:
             self.check_layout()
-        if previous_pause != self.pause_time:
-            raise RetryBeforeSend("暂停后重新定位")
         if self.task.guard:
             self.task.guard.confirm(xy)
+        if self.task.fixed_guards:
+            self.check_layout()
+            self.task.fixed_guards[self.index - 1].check(xy)
 
     def begin_hold(self):
         # The press is already sent. The pre-send retry budget must not shorten it.
@@ -390,6 +339,7 @@ class Runner:
         except RetryBeforeSend as exc:
             if not self.holding:
                 raise
+            self.notice = "长按提前释放，已计为一次发送"
             self.waiting_for = f"等待恢复 · {exc}"
 
     def _perform(self, step, button):
@@ -412,11 +362,14 @@ class Runner:
 
     def check_layout(self):
         if self.monitors() != self.task.layout:
-            raise Halt("显示器布局已变，已停止")
+            raise Halt("显示器布局已变，已停止，请重新核对点位")
 
     def _attempt(self, step, button):
         self.check_layout()
         xy = step.xy
+        if self.task.fixed_guards:
+            fixed = self.task.fixed_guards[self.index - 1]
+            fixed.check(fixed.xy)
         if self.task.guard and not self.task.points:
             self.wait_for_hit()
         else:
@@ -430,6 +383,8 @@ class Runner:
         self.count += 1
 
     def _loop(self, task, event):
+        self._last = self.clock()
+        self._wait_shortcut(task.start_keys_down)
         self._last = self.clock()
         self._sleep(task.delay, countdown=True)
         targets = task.points or (None,)

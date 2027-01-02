@@ -190,6 +190,17 @@ def key_name(code):
                     [next(k for k, v in VK.items() if v == vk)])
 
 
+def shortcut_pressed(key):
+    mods, vk = key_code(key)
+    if not mods:
+        return None
+    keys = [vk]
+    for name, code in (("ctrl", 17), ("alt", 18), ("shift", 16), ("win", 91), ("win", 92)):
+        if mods & MODS[name]:
+            keys.append(code)
+    return lambda: any(user.GetAsyncKeyState(code) & 0x8000 for code in keys)
+
+
 def check_keys(keys):
     codes = {action: key_code(key) for action, key in keys.items()}
     if len(set(codes.values())) != len(codes):

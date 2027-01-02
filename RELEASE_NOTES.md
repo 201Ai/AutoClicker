@@ -1,3 +1,20 @@
+# AutoClicker v2.0.7 · 固定点位安全模式与自动备份
+
+Windows x64 · [便携版 ZIP](https://github.com/201Ai/AutoClicker/releases/download/v2.0.7/AutoClicker-v2.0.7-windows-x64.zip) · [SHA256SUMS.txt](https://github.com/201Ai/AutoClicker/releases/download/v2.0.7/SHA256SUMS.txt)
+
+本版汇总 v2.0.2 至 v2.0.7，基于 v2.0.1（7f90fc6）。中间版本的实际改动见 [CHANGELOG](https://github.com/201Ai/AutoClicker/blob/v2.0.7/CHANGELOG.md) 和 [版本索引](https://github.com/201Ai/AutoClicker/blob/v2.0.7/VERSION_INDEX.md)。
+
+- v2.0.2 改进组合热键、保护等待、失焦与遮挡检查，以及异常停止原因。
+- v2.0.3 至 v2.0.5 重整设置和主窗布局，加入迷你窗紧急停止、页内高级设置提醒及中英双语许可。任务列表在 v2.0.4 退役，源码留档。
+- v2.0.6 至 v2.0.7 新用户默认启用固定点位偏移保护与安全模式，阈值为 30 像素。核对列表坐标后启动，发送前校验目标窗口和坐标。旧配置沿用已保存的值，安全模式可在「设置 → 高级 → 固定点位」启用。
+- 启动及其后每小时自动备份。验证新自动备份后，清理超过 7 天且排在最近 5 份之外的自动备份。手动备份由用户管理。
+
+升级前在旧版保存并导出全量备份，退出旧版。完整解压 ZIP 并保留 EXE 旁的 `_internal`。可在「备份管理」导入旧备份并确认恢复。配置格式仍为 3。默认读取便携目录，可使用 `--user-data` 改用独立用户目录。
+
+本地 Windows x64 全量回归 144 项通过，使用临时配置及模拟输入，另验证便携包隔离启动、首次默认值、启动备份和正常退出。特殊应用可能忽略定向点击。混合 DPI 跨屏、真实锁屏、休眠和远程会话断开仍待实机复核。
+
+---
+
 # AutoClicker v2.0.1 · 运行保护与任务列表
 
 Windows x64 · [便携版 ZIP](https://github.com/201Ai/AutoClicker/releases/download/v2.0.1/AutoClicker-v2.0.1-windows-x64.zip) · [SHA256SUMS.txt](https://github.com/201Ai/AutoClicker/releases/download/v2.0.1/SHA256SUMS.txt)

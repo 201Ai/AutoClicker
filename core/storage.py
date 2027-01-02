@@ -8,11 +8,11 @@ import tempfile
 import time
 from pathlib import Path
 
-VERSION = "2.0.1"
+VERSION = "2.0.7"
 SCHEMA = 3
 MAX_INTERVAL = 9999
 MAX_LOOP = 99999
-AUTO_BACKUP_INTERVAL_SECONDS = 30 * 60
+AUTO_BACKUP_INTERVAL_SECONDS = 60 * 60
 AUTO_BACKUP_RETRY_SECONDS = 60
 AUTO_BACKUP_COUNT = 5
 AUTO_BACKUP_DAYS = 7
@@ -21,8 +21,8 @@ MIN_RADIUS, MAX_RADIUS = 15, 36
 MIN_OPACITY = 30
 MARKER_DEFAULTS = {"marker_color": "蓝色", "radius": 21, "marker_opacity": 100,
                    "arrows": True, "coords": True}
-KEY_LABELS = {"f2_hotkey": "采集点位", "f4_hotkey": "开始/停止", "panic_hotkey": "紧急停止"}
-DEFAULT_KEYS = {"f2_hotkey": "f2", "f4_hotkey": "f4", "panic_hotkey": "ctrl+alt+esc"}
+KEY_LABELS = {"f2_hotkey": "采集点位", "f4_hotkey": "启动/停止", "panic_hotkey": "紧急停止"}
+DEFAULT_KEYS = {"f2_hotkey": "f2", "f4_hotkey": "f4", "panic_hotkey": "f6"}
 
 
 def parameters(interval, loops, button):
@@ -100,7 +100,7 @@ def limits(data):
     return {k: values[k] for k in ("delay", "duration", "max_clicks", "until", "origin")}
 
 
-DEFAULT_SOUNDS = dict(normal=False, alert=True, volume=45, muted=False)
+DEFAULT_SOUNDS = dict(normal=True, alert=True, volume=50, muted=False)
 
 
 def sound_settings(data):
@@ -132,9 +132,15 @@ def normalize_opacities(settings):
     return result
 
 
-PROTECTION_DEFAULTS = dict(stop_on_move=True, move_px=20, stop_on_focus=True,
-                           edge_px=16, edge_ms=500)
-PROTECTION_RANGES = {"move_px": ("固定点位允许偏移", 1, 50),
+PROTECTION_DEFAULTS = dict(stop_on_move=False, move_px=20, stop_on_focus=False,
+                           edge_px=16, edge_ms=500, modifier_seconds=0, wait_return=False,
+                           focus_ms=1000, bound_focus_ms=1000, cover_ms=500, move_ms=100)
+PROTECTION_RANGES = {"modifier_seconds": ("修饰键等待（0 不限）", 0, 3600),
+                     "focus_ms": ("未绑定失焦等待", 0, 60000),
+                     "bound_focus_ms": ("绑定失焦等待", 0, 60000),
+                     "cover_ms": ("绑定遮挡等待", 0, 60000),
+                     "move_ms": ("绑定移动等待", 0, 60000),
+                     "move_px": ("固定点位允许偏移", 1, 50),
                      "edge_px": ("越界距离", 0, 200), "edge_ms": ("越界时间", 0, 5000)}
 
 
@@ -143,16 +149,13 @@ def protection(data):
     for key, (label, low, high) in PROTECTION_RANGES.items():
         if type(result[key]) is not int or not low <= result[key] <= high:
             raise ValueError(f"{label}须为 {low}～{high} 的整数")
-    if any(type(result[k]) is not bool for k in ("stop_on_move", "stop_on_focus")):
+    if any(type(result[k]) is not bool for k in ("stop_on_move", "stop_on_focus", "wait_return")):
         raise ValueError("运行保护开关无效")
     return result
 
 
 def run_keys(settings):
-    keys = {k: settings[k] for k in DEFAULT_KEYS}
-    if settings.get("pause_hotkey"):
-        keys["pause_hotkey"] = settings["pause_hotkey"]
-    return keys
+    return {k: settings[k] for k in DEFAULT_KEYS}
 
 
 def preferences(data):
@@ -166,12 +169,13 @@ def preferences(data):
             raise ValueError("界面或触发方式无效")
         result[key] = value
     if result["trigger"] == "按住" and "+" in data.get("f4_hotkey", "f4"):
-        raise ValueError("按住模式仅支持单键，请先修改开始/停止快捷键")
-    opacity = data.get("mini_opacity", 95)
-    pause = data.get("pause_hotkey", "")
-    if not isinstance(pause, str):
-        raise ValueError("任务列表暂停键无效")
-    return dict(result, **protection(data), pause_hotkey=pause, sounds=sound_settings(data.get("sounds", DEFAULT_SOUNDS)), mini_opacity=opacity)
+        raise ValueError("按住模式仅支持单键，请先修改启动/停止快捷键")
+    fixed_safety = data.get("fixed_safety", False)
+    if type(fixed_safety) is not bool:
+        raise ValueError("固定点位安全模式开关无效")
+    opacity = data.get("mini_opacity", 90)
+    return dict(result, **protection(data), sounds=sound_settings(data.get("sounds", DEFAULT_SOUNDS)),
+                mini_opacity=opacity, fixed_safety=fixed_safety)
 
 
 def decode(kind, data):
@@ -184,6 +188,14 @@ def decode(kind, data):
         data = data[kind]
     if kind == "settings":
         data = normalize_opacities(data)
+        if data:
+            # Old configurations without these fields used the original safeguards.
+            data.setdefault("stop_on_focus", True)
+            data.setdefault("stop_on_move", True)
+        else:
+            # Fresh settings use the new fixed-point defaults. Older files keep
+            # the historical fallback in PROTECTION_DEFAULTS.
+            data = {"stop_on_move": True, "move_px": 30, "fixed_safety": True}
         if data.get("mode", "fixed") not in ("fixed", "follow"):
             raise ValueError("点击模式无效")
         for key in (*DEFAULT_KEYS, "geo", "current_profile"):
@@ -276,17 +288,14 @@ class Backups:
         for path in files:
             try:
                 self.read(path)
-            except IncompleteBackup:
-                stale.append(path)
-                continue
             except (OSError, ValueError, RecursionError):
                 # Keep files we cannot inspect, including snapshots from a newer version.
                 logging.warning("跳过无法验证的备份 %s", path.name)
                 continue
             valid.append(path)
-            if not path.name.startswith("manual-"):
+            if path.name.startswith("auto-"):
                 count += 1
-                if path != valid[0] and (count > AUTO_BACKUP_COUNT or path.stat().st_mtime < cutoff):
+                if count > AUTO_BACKUP_COUNT and path.stat().st_mtime < cutoff:
                     stale.append(path)
         return valid, stale
 
@@ -295,7 +304,7 @@ class Backups:
             raise ValueError("请重新选择有效的备份")
         path.unlink()
 
-    def clean(self):
+    def _clean(self):
         try:
             _, stale = self.scan()
             for path in stale:
@@ -309,8 +318,9 @@ class Backups:
         payload = json.dumps({"version": SCHEMA, **data}, ensure_ascii=False,
                              allow_nan=False, indent=2).encode("utf-8")
         path = self._store(payload, data, "manual" if manual else "auto")
-        self.last_backup = time.monotonic()
-        self.clean()
+        if not manual:
+            self.last_backup = time.monotonic()
+            self._clean()
         return path
 
     def _store(self, payload, data, kind):
@@ -321,8 +331,15 @@ class Backups:
         if os.path.lexists(path):
             raise FileExistsError("备份文件已存在")
         atomic_write(path, payload)
-        if self.read(path) != data:
-            raise ValueError("备份校验失败")
+        try:
+            if self.read(path) != data:
+                raise ValueError("备份校验失败")
+        except (OSError, ValueError, RecursionError):
+            try:
+                self.delete(path)
+            except (OSError, ValueError):
+                logging.warning("无法移除本次校验失败的备份 %s", path.name, exc_info=True)
+            raise
         return path
 
     def import_backup(self, source, validate):

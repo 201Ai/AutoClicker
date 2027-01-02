@@ -1,0 +1,766 @@
+--- a/core/runner.py
++++ b/core/runner.py
+@@ -54,8 +54,21 @@
+     move_ms: int = PROTECTION_DEFAULTS["move_ms"]
+     wait_return: bool = False
++    next_on_limit: bool = False
+ 
+     @property
+     def edge_limit(self):
+         return None if self.wait_return else self.edge_px
++
++
++@dataclass(frozen=True)
++class Entry:
++    name: str
++    task: Task
++    seconds: float = 0
++    waiting: bool = False
++
++
++class ItemFinished(Exception):
++    """Time budget of a sequence item expired."""
+ 
+ 
+@@ -102,6 +115,9 @@
+         self.reason = self.result = ""
+         self.elapsed = self.remaining = self.count = self.cycles = self.index = 0
+-        self._reset_input()
++        self.paused = threading.Event()
++        self.pause_ready = threading.Event()
++        self._reset_item()
+         self.terminal = threading.Lock()
++        self.resume_notice = ""
+         self.in_attempt = False
+         self.kind = None
+@@ -113,5 +129,17 @@
+         return self.thread is not None
+ 
+-    def start(self, task):
++    def start_sequence(self, entries, repeats):
++        entries = tuple(entries)
++        if any(entry.task.guard or entry.task.compat_click or
++               (entry.waiting and entry.seconds <= 0) or
++               (not entry.waiting and (not entry.task.points or
++                                       (not entry.task.loop_count and entry.seconds <= 0)))
++               for entry in entries):
++            raise ValueError("任务列表仅支持有执行条件的未绑定固定点位或等待")
++        if not entries or not 1 <= repeats <= 99999:
++            raise ValueError("请添加任务并填写正确的重复次数")
++        return self.start(entries[0].task, entries, repeats)
++
++    def start(self, task, entries=(), repeats=1):
+         if self.busy:
+             return False
+@@ -121,5 +149,8 @@
+         self.kind = None
+         self.notice = ""
+-        self._reset_input()
++        self.paused.clear()
++        self.pause_ready.clear()
++        self.resume_notice = ""
++        self._reset_item()
+         self.task = task
+         self.event = threading.Event()
+@@ -127,5 +158,5 @@
+         self.elapsed = self.count = self.cycles = self.index = 0
+         self.remaining = task.delay
+-        self.thread = threading.Thread(target=self._execute, args=(task, self.event),
++        self.thread = threading.Thread(target=self._execute, args=(task, self.event, entries, repeats),
+                                        name="clicker", daemon=True)
+         try:
+@@ -143,4 +174,13 @@
+                 self.reason, self.kind = reason, kind
+             self.event.set()
++
++    def toggle_pause(self, resume_keys_down=None):
++        if self.busy and not self.event.is_set() and not self.result:
++            self.resume_notice = ""
++            if self.paused.is_set():
++                self.resume_keys_down = resume_keys_down
++                self.paused.clear()
++            else:
++                self.paused.set()
+ 
+     def _complete(self, message, kind):
+@@ -153,10 +193,12 @@
+             self.result = message
+ 
+-    def _reset_input(self):
++    def _reset_item(self):
+         self.next_layout_check = 0
++        self.resume_keys_down = None
+         self.check_input = self.outside_since = None
+         self.holding = False
+         self._clear_wait()
+-        self.hold = 0
++        self.item_seconds = self.pause_time = self.hold = 0
++        self.stage = ""
+ 
+     def finish(self):
+@@ -166,11 +208,34 @@
+         with self.terminal:
+             self.thread = self.event = None
+-        self._reset_input()
++        self._reset_item()
++        self.paused.clear()
++        self.pause_ready.clear()
++        self.resume_notice = ""
+         self.remaining = 0
+         return self.reason or self.result
+ 
+-    def _execute(self, task, event):
++    def _execute(self, task, event, entries, repeats):
+         try:
+-            self._loop(task, event)
++            if entries:
++                for n in range(repeats):
++                    for i, entry in enumerate(entries, 1):
++                        if event.is_set():
++                            return
++                        self._reset_item()
++                        self.stage = f"第 {n+1}/{repeats} 次 · {i}/{len(entries)} · {entry.name}"
++                        self.task = entry.task
++                        self.item_seconds = entry.seconds
++                        self.remaining = self.task.delay
++                        self.elapsed = self.cycles = self.index = self.count = 0
++                        try:
++                            if entry.waiting:
++                                self._last = self.clock()
++                                self.wait(entry.seconds)
++                            else:
++                                self._loop(self.task, event)
++                        except ItemFinished:
++                            continue
++            else:
++                self._loop(task, event)
+             self._complete("已完成", End.COMPLETE)
+         except Halt as exc:
+@@ -193,4 +258,11 @@
+         self.waiting_for = f"等待恢复 · {exc}"
+ 
++    def _pause(self, now):
++        self.pause_ready.set()
++        try:
++            self._resume_when_safe(now)
++        finally:
++            self.pause_ready.clear()
++
+     def _wait_shortcut(self, keys_down):
+         if not keys_down or not keys_down():
+@@ -203,7 +275,37 @@
+                 if self.task.deadline and time.time() >= self.task.deadline:
+                     raise Halt("已到今日停止时间", End.LIMIT)
++                if self.paused.is_set():
++                    return
+             self.check_layout()
+         finally:
+             self.waiting_for = ""
++
++    def _resume_when_safe(self, now):
++        while True:
++            while self.paused.is_set():
++                if self.event.wait(.015):
++                    raise Halt("已停止")
++                if self.task.deadline and time.time() >= self.task.deadline:
++                    raise Halt("已到今日停止时间", End.LIMIT)
++            self._wait_shortcut(self.resume_keys_down)
++            self.resume_keys_down = None
++            if self.paused.is_set():
++                continue
++            if self.event.is_set():
++                raise Halt("已停止")
++            if self.task.deadline and time.time() >= self.task.deadline:
++                raise Halt("已到今日停止时间", End.LIMIT)
++            if self.monitors() != self.task.layout:
++                self.resume_notice = "显示器布局已变，请恢复后继续"
++            elif self.check_input and not self.check_input.can_resume():
++                self.resume_notice = "请切回原窗口后继续"
++            else:
++                break
++            self.paused.set()
++        if self.check_input:
++            self.check_input.xy = None
++        self.resume_notice = ""
++        self._last = self.clock()
++        self.pause_time += self._last - now
+ 
+     def _tick(self):
+@@ -228,4 +330,8 @@
+             raise Halt("已松开开始/停止快捷键", End.USER)
+         self._limits()
++        if self.paused.is_set() and not self.holding:
++            self._pause(now)
++            now = self._last
++            self._clear_wait()
+         if self.waiting_for and now >= self.next_layout_check:
+             self.check_layout()
+@@ -266,4 +372,6 @@
+         if not self.in_attempt and self.outside_since is None:
+             self._clear_wait()
++        if self.item_seconds and self.elapsed >= self.item_seconds:
++            raise ItemFinished
+         return hit
+ 
+@@ -274,4 +382,6 @@
+         time_limit = self.task.duration and self.elapsed >= self.task.duration
+         if count_limit or time_limit:
++            if self.stage and self.task.next_on_limit:
++                raise ItemFinished
+             raise Halt("已达到设定的累计点击次数" if count_limit else "已达到设定的运行时间", End.LIMIT)
+ 
+@@ -299,5 +409,9 @@
+         end = self.clock() + seconds
+         while (left := end - self.clock()) > 1e-7:
++            if self.holding and self.paused.is_set():
++                return
++            before = self.pause_time
+             self._tick()
++            end += self.pause_time - before
+             self.event.wait(min(left, .015))
+             if countdown:
+@@ -309,7 +423,10 @@
+     def confirm(self, xy):
+         """Re-check after moving and immediately before input."""
++        previous_pause = self.pause_time
+         self._tick()
+         if self.waiting_for:
+             self.check_layout()
++        if previous_pause != self.pause_time:
++            raise RetryBeforeSend("暂停后重新定位")
+         if self.task.guard:
+             self.task.guard.confirm(xy)
+--- a/core/plans.py
++++ b/core/plans.py
+@@ -2,6 +2,6 @@
+ from datetime import datetime
+ 
+-from core.runner import Halt, Step
+-from core.storage import limits, point
++from core.runner import Entry, Halt, Step, Task, visible
++from core.storage import limits, options, point
+ 
+ 
+@@ -25,2 +25,25 @@
+     return tuple(Step((p["x"], p["y"]), p["interval"], p["button"], p["count"], p["hold"])
+                  for p in rows)
++
++
++def sequence(rows, profiles, bindings, layout, native, protections=None):
++    result = []
++    for name, mode, amount, saved in rows:
++        if mode == "等待秒数":
++            result.append(Entry("等待", Task((), .1, 0, "left", layout), amount, True))
++            continue
++        profile = profiles.get(name)
++        if not profile or profile != saved:
++            raise Halt(f"方案「{name}」已变更或缺失，请重新添加")
++        if name in bindings or profile.get("origin") is not None or not profile["points"]:
++            raise Halt(f"「{name}」需要未绑定窗口且含点位的方案")
++        if "layout" in profile and profile["layout"] != [list(r) for r in layout]:
++            raise Halt(f"「{name}」显示器布局已变，请先单独运行核对")
++        steps = make_steps(profile)
++        if not all(visible(step.xy, layout) for step in steps):
++            raise Halt(f"「{name}」点位超出屏幕")
++        config = options(profile)
++        config["loop_count"] = amount if mode == "轮数" else 0
++        task = Task(steps, layout=layout, native=native, **(protections or {}), **config, **stop_rules(profile))
++        result.append(Entry(name, task, amount if mode == "运行秒数" else 0))
++    return tuple(result)
+--- a/core/clicker.py
++++ b/core/clicker.py
+@@ -28,5 +28,7 @@
+                 deadline = time.monotonic() + timeout
+             event.waiting_for = "等待松开 Ctrl / Shift / Alt / Win…"
++            before_pause = event.pause_time
+             event.wait(0.01)
++            deadline += event.pause_time - before_pause
+             if timeout and time.monotonic() >= deadline:
+                 raise Halt(f"修饰键持续按下超过 {timeout} 秒，已停止")
+--- a/core/storage.py
++++ b/core/storage.py
+@@ -135,5 +135,6 @@
+ PROTECTION_DEFAULTS = dict(stop_on_move=True, move_px=20, stop_on_focus=True,
+                            edge_px=16, edge_ms=500, modifier_seconds=0, wait_return=False,
+-                           focus_ms=1000, bound_focus_ms=1000, cover_ms=500, move_ms=100)
++                           focus_ms=1000, bound_focus_ms=1000, cover_ms=500, move_ms=100,
++                           next_on_limit=False)
+ PROTECTION_RANGES = {"modifier_seconds": ("修饰键等待（0 不限）", 0, 3600),
+                      "focus_ms": ("未绑定失焦等待", 0, 60000),
+@@ -150,5 +151,5 @@
+         if type(result[key]) is not int or not low <= result[key] <= high:
+             raise ValueError(f"{label}须为 {low}～{high} 的整数")
+-    if any(type(result[k]) is not bool for k in ("stop_on_move", "stop_on_focus", "wait_return")):
++    if any(type(result[k]) is not bool for k in ("stop_on_move", "stop_on_focus", "wait_return", "next_on_limit")):
+         raise ValueError("运行保护开关无效")
+     return result
+@@ -156,5 +157,8 @@
+ 
+ def run_keys(settings):
+-    return {k: settings[k] for k in DEFAULT_KEYS}
++    keys = {k: settings[k] for k in DEFAULT_KEYS}
++    if settings.get("pause_hotkey"):
++        keys["pause_hotkey"] = settings["pause_hotkey"]
++    return keys
+ 
+ 
+@@ -172,5 +176,8 @@
+         raise ValueError("按住模式仅支持单键，请先修改开始/停止快捷键")
+     opacity = data.get("mini_opacity", 95)
+-    return dict(result, **protection(data), sounds=sound_settings(data.get("sounds", DEFAULT_SOUNDS)), mini_opacity=opacity)
++    pause = data.get("pause_hotkey", "")
++    if not isinstance(pause, str):
++        raise ValueError("任务列表暂停键无效")
++    return dict(result, **protection(data), pause_hotkey=pause, sounds=sound_settings(data.get("sounds", DEFAULT_SOUNDS)), mini_opacity=opacity)
+ 
+ 
+--- a/ui/main_window.py
++++ b/ui/main_window.py
+@@ -26,4 +26,5 @@
+ from core.session_events import SessionEvents
+ from core.plans import make_steps, stop_rules
++from ui.sequence import SequenceDialog
+ from ui.point_editor import PointForm, MarkerForm, Form, Overlay, fmt, seconds, reorder
+ from ui.title_pin import TitlePin
+@@ -97,4 +98,8 @@
+         self.ignore_before = 0
+         self.panic_until = 0
++        self.sequence_active = False
++        self.sequence_confirming = False
++        self.sequence_rows = []
++        self.sequence_repeats = "1"
+         self.record_error = None
+         self.current = ""
+@@ -184,4 +189,9 @@
+             notify(getattr(self, "settings", settings), "异常提示音")
+             raise
++
++    def _sequence(self):
++        if self._can_edit_points() and not self.runner.busy and not self.modal and self._commit():
++            self._hide()
++            self._dialog(SequenceDialog, self)
+ 
+     def _manage(self):
+@@ -597,4 +607,5 @@
+         self.btn_new = button(row, "新建方案", self._new_profile, 10)
+         self.manage_btn = button(row, "方案管理", self._manage, 10)
++        self.sequence_btn = button(row, "任务列表", self._sequence, 9)
+         self.points_frame = ttk.LabelFrame(main, padding=8)
+         self.points_frame.pack(fill="both", expand=True, pady=(0, 8))
+@@ -1349,7 +1360,9 @@
+             if r.waiting_for:
+                 message = r.waiting_for
++            if r.paused.is_set():
++                message = r.resume_notice or "已暂停"
+             if r.task.compat_click:
+                 message = "兼容点击 · " + message
+-            if not r.waiting_for:
++            if not r.waiting_for and not r.paused.is_set():
+                 message = self.key_warning or r.notice or message
+             self._status(message, "#087257")
+@@ -1375,4 +1388,9 @@
+ 
+     def _active_keys(self, keys):
++        if self.sequence_active and not self.minimized:
++            active = self._mini_keys(keys)
++            if keys.get("pause_hotkey"):
++                active["pause_hotkey"] = keys["pause_hotkey"]
++            return active
+         if self.modal or self.minimized:
+             return {"panic_hotkey": keys["panic_hotkey"]}
+@@ -1380,4 +1398,5 @@
+             return self._mini_keys(keys)
+         active = self._all_keys(keys)
++        active.pop("pause_hotkey", None)
+         if not self._can_edit_points():
+             active.pop("f2_hotkey")
+@@ -1421,4 +1440,5 @@
+         dialog.withdraw()
+         title = (f"热键 · {action[7:]}" if action.startswith("switch:")
++                 else "快捷键 · 任务列表暂停/继续" if action == "pause_hotkey"
+                  else f"快捷键 · {KEY_LABELS[action]}")
+         dialog.title(title)
+@@ -1638,4 +1658,9 @@
+                         self.runner.stop("已紧急停止", End.EMERGENCY)
+                 elif revision == self.revision and action in self._active_keys(self.keys):
++                    if action == "pause_hotkey":
++                        if (self.runner.busy and when >= self.runner.started_at
++                                and time.monotonic() - when < .5 and not self.sequence_confirming):
++                            self.runner.toggle_pause(win.shortcut_pressed(self.keys["pause_hotkey"]))
++                        continue
+                     if action == "f4_hotkey" and self.runner.busy:
+                         if when < self.runner.started_at:
+@@ -1666,7 +1691,15 @@
+             done = self.runner.finish()
+             if done:
+-                self._editing(True)
++                was_sequence = self.sequence_active
++                if was_sequence:
++                    self.sequence_active = False
++                    self.runner.excluded_window = None
++                    self._bind()
++                else:
++                    self._editing(True)
+                 self._statistics()
+                 sound = self.runner.kind.sound
++                if self.runner.kind is End.COMPLETE and was_sequence:
++                    done = "任务列表已执行完成"
+                 if self.runner.notice:
+                     done += " · " + self.runner.notice
+--- a/ui/preferences_ui.py
++++ b/ui/preferences_ui.py
+@@ -117,4 +117,6 @@
+         for name in ("edge_px", "edge_ms", "wait_return"):
+             locks[name] = "请切换到跟随鼠标模式后设置。"
++    if not app._can_edit_points():
++        locks["pause_hotkey"] = "请在高级模式的固定点位主窗口设置任务列表暂停键。"
+     if app.mini:
+         locks["minimize"] = "展开主窗口后可设置最小化行为。"
+@@ -162,4 +164,5 @@
+         ordinary = group(advanced_left, "普通点击")
+         input_safety = group(advanced_left, "输入与未绑定窗口")
++        sequence = group(advanced_left, "任务列表")
+         fixed = group(advanced_right, "固定点位")
+         bound = group(advanced_right, "绑定窗口")
+@@ -209,4 +212,25 @@
+             self.key_buttons[action] = button
+             apply_lock(row, action)
++        pause_row = ttk.Frame(shortcuts)
++        pause_row.pack(fill="x", pady=4)
++        ttk.Label(pause_row, text="列表暂停/继续", width=13).pack(side="left")
++
++        def pause_key(clear=False):
++            if "pause_hotkey" in locks:
++                return
++            key = "" if clear else app._record("pause_hotkey", self, app._all_keys(keys))
++            if key is not None:
++                if key:
++                    keys["pause_hotkey"] = key
++                else:
++                    keys.pop("pause_hotkey", None)
++                self.pause_key_btn.configure(text=show_key(key) or "未设置")
++                dirty()
++
++        self.pause_key_btn = ttk.Button(pause_row, text=show_key(keys.get("pause_hotkey", "")) or "未设置",
++                                        command=pause_key)
++        self.pause_key_btn.pack(side="left", fill="x", expand=True)
++        ttk.Button(pause_row, text="清除", width=6, command=lambda: pause_key(True)).pack(side="left", padx=(5, 0))
++        apply_lock(pause_row, "pause_hotkey")
+         if "f2_hotkey" not in locks:
+             note(shortcuts, "方案热键请在「方案管理」中设置。")
+@@ -250,4 +274,5 @@
+         number(input_safety, "focus_ms", switch="stop_on_focus")
+         note(input_safety, "失焦等待设为 0 时立即停止。关闭失焦保护可能点到其他窗口。保护等待不计入运行时长。")
++        toggle(sequence, "next_on_limit", "达到方案次数或时长上限后继续下一项")
+ 
+         toggle(fixed, "stop_on_move", "启用间隔及长按偏移保护")
+@@ -362,4 +387,6 @@
+             values = {key: var.get() for key, var in fields.items() if key not in locks}
+             values.update({key: value for key, value in keys.items() if key not in locks})
++            if "pause_hotkey" not in locks:
++                values["pause_hotkey"] = keys.get("pause_hotkey", "")
+             if "mini_opacity" not in locks:
+                 values["mini_opacity"] = self.opacity.get()
+--- a/tests/test_features.py
++++ b/tests/test_features.py
+@@ -358,8 +358,12 @@
+                 fields["edge_ms"].set("12")
+                 fields["stop_on_focus"].set(False)
++                with patch.object(a, "_record", return_value="f9"):
++                    dlg.pause_key_btn.invoke()
+                 dlg.apply_btn.invoke()
+                 self.assertEqual(a.settings_store.load()["move_px"], 31)
+                 self.assertEqual(a.settings["edge_ms"], 500)
+                 self.assertFalse(a.settings["stop_on_focus"])
++                self.assertNotIn("pause_hotkey", a._active_keys(a.keys))
++                self.assertEqual(a.keys["pause_hotkey"], "f9")
+             else:
+                 fields["edge_ms"].set("0")
+@@ -375,4 +379,60 @@
+             a.mode_follow_rb.invoke()
+             a._preferences()
++
++    def test_sequence_hotkey_and_close_confirmation(self):
++        app = self.gui
++        app.apply_preferences({"pause_hotkey": "f9"})
++        def exercise(dlg, parent):
++            dlg.mode.set("等待秒数")
++            dlg.amount.delete(0, "end")
++            dlg.amount.insert(0, "10")
++            dlg.add()
++            dlg.start()
++            self.assertIn("pause_hotkey", app._active_keys(app.keys))
++            app.events.put((app.revision, "pause_hotkey", time.monotonic()))
++            self.root.after_cancel(app.poll_id)
++            app._poll()
++            self.assertTrue(app.runner.pause_ready.wait(1))
++            with patch("ui.sequence.messagebox.askyesno", side_effect=[False, True]) as ask:
++                dlg.close()
++                self.root.after(120, self.root.quit)
++                self.root.mainloop()
++                self.assertTrue(app.runner.paused.is_set())
++                dlg.close()
++                self.root.after(400, self.root.quit)
++                self.root.mainloop()
++                self.assertEqual(ask.call_count, 2)
++            self.assertFalse(dlg.winfo_exists())
++            self.assertFalse(app.runner.busy)
++            self.assertIn("关闭任务列表", app.runner.reason)
++        with patch("ui.sequence.show_dialog", exercise):
++            app._sequence()
++        self.assertNotIn("pause_hotkey", app._active_keys(app.keys))
++
++    def test_sequence_dialog(self):
++        from ui import sequence
++        app = self.gui
++        def exercise(dialog, parent):
++            dialog.profile.set("A")
++            dialog.add()
++            self.assertEqual(len(app.sequence_rows), 1, dialog.status["text"])
++            dialog.start()
++            self.assertTrue(app.sequence_active, dialog.status["text"])
++            self.assertEqual(set(app._active_keys(app.keys)), {"panic_hotkey", "f4_hotkey"})
++            dialog.space(None)
++            dialog.space(None)
++            self.assertTrue(app.runner.paused.is_set())
++            dialog.release_space(None)
++            dialog.space(None)
++            app.runner.thread.join(2)
++            self.assertEqual(self.click.call_count, 2)
++            self.root.after(130, dialog.close)
++            dialog.wait_window()
++        with patch.object(sequence, "show_dialog", exercise):
++            app._sequence()
++        self.assertFalse(app.sequence_active)
++        self.assertFalse(app.modal)
++        self.assertFalse(app.runner.busy)
++        self.assertEqual(len(app.sequence_rows), 1)
+ 
+     def test_minimize_preference(self):
+@@ -464,4 +524,6 @@
+                     r.elapsed, r.count, r.cycles, r.remaining = 4, 3, 2, 0
+                     r.waiting_for = "兼容点击 · 等待恢复 · 窗口正在捕获鼠标、显示菜单或移动"
++                    r.resume_notice = "请切回原窗口后继续"
++                    r.paused.is_set.return_value = False
+                     for r.busy in (True, False):
+                         a._editing(not r.busy)
+@@ -471,4 +533,12 @@
+                         self.root.update_idletasks()
+                         self.assertEqual(before, (self.root.geometry(), self.root.minsize()))
++                        if r.busy:
++                            r.paused.is_set.return_value = True
++                            a._statistics()
++                            self.root.update_idletasks()
++                            a._check_size()
++                            self.root.update_idletasks()
++                            self.assertEqual(before, (self.root.geometry(), self.root.minsize()))
++                            r.paused.is_set.return_value = False
+                         self.assertEqual(bool(a.progress_row.winfo_ismapped()), r.busy)
+                         self.assertLessEqual(a.footer_hint.winfo_rooty()+a.footer_hint.winfo_height(),
+@@ -1218,5 +1288,5 @@
+                 advanced = tabs.nametowidget(tabs.select())
+                 self.assertEqual(set(dlg.protection_fields), {
+-                    *PROTECTION_RANGES, "stop_on_focus", "stop_on_move", "wait_return",
++                    *PROTECTION_RANGES, "stop_on_focus", "stop_on_move", "wait_return", "next_on_limit",
+                 })
+                 backend = next(widget for widget in descendants(advanced)
+--- a/tests/test_stop_policy.py
++++ b/tests/test_stop_policy.py
+@@ -6,5 +6,5 @@
+ from unittest.mock import Mock, patch
+ 
+-from core.runner import Runner, End, Task, Halt, RetryBeforeSend
++from core.runner import Runner, End, Entry, Task, Halt, RetryBeforeSend
+ from core import target_window as target, windows_input as win
+ 
+@@ -30,4 +30,25 @@
+         return self.r.finish()
+ 
++    def test_previous_item_check_does_not_leak(self):
++        def first(*args):
++            def verify():
++                if self.r.stage.endswith("等待"):
++                    raise Halt("上一项残留")
++            self.r.check_input = verify
++        self.send.side_effect = first
++        self.r.start_sequence([Entry("A", ONE), Entry("等待", replace(ONE, points=()), .04, True)], 1)
++        self.assertEqual(self.finish(), "已完成")
++        self.assertEqual(self.r.kind, End.COMPLETE)
++
++    def test_item_seconds_cannot_override_limit(self):
++        now = [0.]
++        self.r.clock = lambda: now[0]
++        self.send.side_effect = lambda *_: now.__setitem__(0, 1.1)
++        first = Entry("A", replace(ONE, loop_count=0, max_clicks=1), 1)
++        self.r.start_sequence([first, Entry("B", ONE)], 2)
++        self.assertIn("累计点击", self.finish())
++        self.assertEqual(self.r.kind, End.LIMIT)
++        self.send.assert_called_once()
++
+     def test_late_stop_and_single_finish(self):
+         self.r.start(ONE)
+@@ -37,4 +58,14 @@
+         self.assertIsNone(self.r.finish())
+         self.assertEqual(self.r.count, 1)
++
++    def test_pause_then_stop_cleans_up(self):
++        self.r.start_sequence([Entry("等待", replace(ONE, points=()), 5, True)], 1)
++        self.r.paused.set()
++        self.r.stop("已紧急停止", End.EMERGENCY)
++        self.r.stop()
++        self.assertEqual(self.finish(), "已紧急停止")
++        self.assertEqual(self.r.kind.sound, "异常提示音")
++        self.assertFalse(self.r.paused.is_set())
++        self.assertEqual((self.r.item_seconds, self.r.stage, self.r.check_input), (0, "", None))
+ 
+     def test_recheck_before_send_once(self):
+@@ -115,4 +146,5 @@
+         self.assertEqual((settings["move_px"], settings["edge_px"], settings["edge_ms"]), (20, 16, 500))
+         self.assertTrue(settings["stop_on_focus"] and settings["stop_on_move"])
++        self.assertFalse(settings["pause_hotkey"])
+         for key, bad in [("move_px", 0), ("move_px", 51), ("edge_px", 201), ("edge_ms", 5001),
+                          ("edge_ms", -1), ("stop_on_move", 1), ("stop_on_focus", None)]:
+@@ -121,5 +153,5 @@
+         with tempfile.TemporaryDirectory() as d:
+             saved = dict(settings, move_px=50, edge_px=200, edge_ms=5000, stop_on_move=False,
+-                         stop_on_focus=False)
++                         stop_on_focus=False, pause_hotkey="ctrl+f7")
+             stores = {k: Store(d, k) for k in ("profiles", "settings")}
+             for store in stores.values():
+@@ -145,4 +177,25 @@
+             free()
+ 
++    def test_pause_rechecks_foreground_before_resume(self):
++        check = Mock()
++        check.can_resume.return_value = False
++        self.send.side_effect = lambda *_: setattr(self.r, "check_input", check)
++        self.r.start_sequence([Entry("A", replace(ONE, loop_count=2, interval=.3))], 1)
++        until = time.monotonic() + 1
++        while self.r.check_input is None and time.monotonic() < until:
++            time.sleep(.005)
++        self.r.toggle_pause()
++        self.assertTrue(self.r.pause_ready.wait(1))
++        check.reset_mock()
++        self.r.toggle_pause()
++        time.sleep(.08)
++        self.assertTrue(self.r.paused.is_set())
++        self.assertIn("原窗口", self.r.resume_notice)
++        check.assert_not_called()
++        check.can_resume.return_value = True
++        self.r.toggle_pause()
++        self.assertEqual(self.finish(), "已完成")
++        self.assertEqual(self.send.call_count, 2)
++
+     def test_focus_recovers_before_send(self):
+         guard = Mock()
+@@ -165,5 +218,5 @@
+         mouse = Mock()
+         mouse.FailSafeException = RuntimeError
+-        event = Mock(task=replace(ONE, modifier_seconds=5))
++        event = Mock(pause_time=0, task=replace(ONE, modifier_seconds=5))
+         with patch.object(win, "user") as api, patch("core.clicker.time.monotonic", side_effect=[0, 1.1, 5.1]):
+             api.GetAsyncKeyState.return_value = 0x8000
+@@ -213,4 +266,14 @@
+             self.assertIn("提前释放", self.r.notice)
+ 
++    def test_limit_can_advance_but_deadline_stops(self):
++        first = replace(ONE, loop_count=0, max_clicks=1, next_on_limit=True)
++        self.r.start_sequence([Entry("A", first, 1), Entry("B", ONE)], 1)
++        self.assertEqual(self.finish(), "已完成")
++        self.assertEqual(self.send.call_count, 2)
++        self.r.start_sequence([Entry("A", replace(first, deadline=time.time()-1), 1),
++                               Entry("B", ONE)], 1)
++        self.assertIn("今日停止时间", self.finish())
++        self.assertEqual(self.send.call_count, 2)
++
+     def test_wait_return_freezes_elapsed(self):
+         guard = Mock()
+--- a/tests/test_upgrade.py
++++ b/tests/test_upgrade.py
+@@ -78,2 +78,86 @@
+             api.SendInput.assert_called_once()
+             mouse.click.assert_not_called()
++
++
++class SequenceTests(unittest.TestCase):
++    def setUp(self):
++        from core.runner import Runner, Task, Entry
++        self.layout = ((0, 0, 100, 100),)
++        self.calls = []
++        self.runner = Runner(lambda xy, *_: self.calls.append(xy), lambda: self.layout)
++        self.a = Entry("A", Task(((10, 12),), .05, 1, "left", self.layout))
++        self.b = Entry("B", Task(((20, 21),), .5, 0, "left", self.layout), .08)
++        self.wait = Entry("等待", Task((), .1, 0, "left", self.layout), .06, True)
++        self.addCleanup(self.runner.stop)
++
++    def finish(self):
++        self.runner.thread.join(2)
++        self.assertFalse(self.runner.thread.is_alive())
++        return self.runner.finish()
++
++    def test_order_and_repeat(self):
++        self.runner.start_sequence([self.a, self.wait, self.b], 2)
++        self.assertEqual(self.finish(), "已完成")
++        self.assertEqual(self.calls, [(10, 12), (20, 21)] * 2)
++
++    def test_pause_resume_and_emergency(self):
++        import time
++        r = self.runner
++        r.start_sequence([self.wait, self.a], 1)
++        r.paused.set()
++        time.sleep(.13)
++        self.assertFalse(self.calls)
++        self.assertLess(r.elapsed, .06)
++        r.paused.clear()
++        self.assertEqual(self.finish(), "已完成")
++        self.assertEqual(len(self.calls), 1)
++        r.start_sequence([self.wait, self.b], 3)
++        r.paused.set()
++        r.stop("已紧急停止")
++        self.assertEqual(self.finish(), "已紧急停止")
++        self.assertEqual(len(self.calls), 1)
++
++    def test_limit_stops_whole_list(self):
++        from dataclasses import replace
++        entry = replace(self.a, task=replace(self.a.task, max_clicks=1))
++        self.runner.start_sequence([entry, self.b], 2)
++        self.assertIn("累计点击", self.finish())
++        self.assertEqual(self.calls, [(10, 12)])
++
++    def test_pause_releases_native_hold(self):
++        import threading
++        from unittest.mock import Mock, patch
++        from core import clicker
++        from core.runner import Entry, Task, Step
++        pressed, released = threading.Event(), threading.Event()
++        r = self.runner
++        mouse = Mock()
++        mouse.position.return_value = (10, 12)
++        mouse.FailSafeException = RuntimeError
++        r.click = lambda *args: clicker.deliver(*args, mouse)
++        task = Task((Step((10, 12), .05, "hold", hold=5),), .05, 1, "left", self.layout, native=True)
++        with patch.object(clicker.win, "user") as user, patch.object(clicker.target_window, "InputCheck"), \
++                patch.object(clicker.target_window, "send_left", side_effect=lambda down: (pressed if down else released).set()):
++            user.GetAsyncKeyState.return_value = 0
++            r.start_sequence([Entry("A", task)], 1)
++            try:
++                self.assertTrue(pressed.wait(1))
++                r.paused.set()
++                self.assertTrue(released.wait(1))
++                self.assertTrue(r.thread.is_alive())
++            finally:
++                r.stop()
++                self.finish()
++
++    def test_stale_or_bound_profile(self):
++        from core.plans import sequence
++        from core.runner import Halt
++        from core.storage import decode
++        profiles = decode("profiles", {"A": dict(points=[[10, 12]])})
++        row = ("A", "轮数", 2, profiles["A"])
++        task = sequence([row], profiles, {}, self.layout, True)[0].task
++        self.assertTrue(task.native)
++        self.assertEqual(task.loop_count, 2)
++        for data, bindings in [({}, {}), ({"A": dict(points=[])}, {}), (profiles, {"A": object()})]:
++            with self.assertRaises(Halt):
++                sequence([row], data, bindings, self.layout, False)

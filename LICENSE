@@ -1,5 +1,5 @@
 AutoClicker 非商业许可协议
-版本 1.1（文本初稿，待专业律师审阅）
+版本 1.1
 版权所有 © 201Ai
 项目主页 https://github.com/201Ai/AutoClicker
 
@@ -58,3 +58,67 @@ Python、Tk、PyAutoGUI、Pillow、pystray 及其他第三方软件、运行库�
 
 本协议的后续版本仅适用于明确采用该版本的发布内容，不追溯改变既有版本已经授予的许可。需要确定某一版本的具体授权条件时，请查阅与该版本一同提供的许可文本。
 协议部分条款无效或不可执行时，其余条款在法律允许的范围内继续有效。权利归属、第三方许可、免责声明及责任限制在授权终止后仍按其性质适用。
+
+----- English -----
+
+AutoClicker Noncommercial License Agreement
+Version 1.1
+Copyright © 201Ai
+Project home https://github.com/201Ai/AutoClicker
+
+1. Scope
+
+This Agreement applies to the original AutoClicker source code, the corresponding original portions of the executable program, documentation, and self-created assets accompanied by this Agreement (collectively, the “Software”). 201Ai grants the rights below only for material that 201Ai is entitled to license. Third-party material is governed by Section 6. Permissions already granted for earlier versions are unaffected by this Agreement.
+
+A “Modified Version” is an adaptation, modification, or repackaging that includes protected content from the Software. Similar functionality alone does not bring an independently created work that uses no protected content within the scope of this Agreement.
+
+The Software makes its source code publicly available and restricts commercial use. Users must comply with this Agreement when exercising the rights it grants. If you disagree with this Agreement, do not exercise rights that depend on its grant. Acts that require no permission under law are unaffected.
+
+2. Free License
+
+Subject to compliance with this Agreement, the rights holder grants users a worldwide, nonexclusive, royalty-free license for noncommercial purposes for the duration of protection of the relevant rights. The license covers only rights that the rights holder may grant, including the rights to run, reproduce, modify, compile, distribute, and make copies available online as necessary for the following purposes:
+1. Downloading, installing, running, copying, and backing up the Software for personal noncommercial purposes.
+2. Inspecting, analyzing, and modifying the Software and compiling Modified Versions for noncommercial learning, research, testing, and improvement.
+3. Sharing the original or modified source code, executables, and documentation free of charge under Section 4.
+
+3. Commercial Use
+
+Noncommercial use means using, providing, or disseminating the Software without the aim of obtaining direct or indirect remuneration, commercial advantage, or business revenue. Commercial use means doing so with the aim of obtaining such benefits. The determination depends on the particular use, charging arrangements, and manner of obtaining benefits. Whether the user is an individual or an organization or whether the download is free is insufficient on its own. Automating tasks for a for-profit business, performing operations on behalf of others for a fee, and using free distribution to attract traffic for profit are all commercial uses. Without prior written authorization from the rights holder, you may not:
+1. Sell or rent the Software, charge for downloads, activation, or member access, or otherwise distribute it for payment.
+2. Earn revenue from distributing or using the Software through advertising, promotion, bundled installations, or similar means.
+3. Integrate the Software or its protected portions into commercial products, paid services, or business automation services.
+4. Circumvent these restrictions by renaming the Software, replacing its icon, changing its code, repackaging it, engaging others, or similar means.
+
+Commercial use and use outside the scope of this Agreement require separate written permission. Contact 201Ai through the project home page to discuss licensing. In your request, identify the user or entity, the Software version, the intended use, and the distribution method. A lack of response does not constitute authorization. Where the parties have a separate written agreement, its terms apply within its agreed scope.
+
+4. Sharing and Modification
+
+When sharing source code or a program package free of charge, include the full text of this Agreement where recipients can readily access it, and retain the original copyright notices, author attribution, project source information, license notices, and disclaimers. You may not grant recipients rights in the original portions of the Software beyond the scope of this Agreement. Recipients may obtain the applicable license directly under this Agreement. A Modified Version must distinguish the licensing terms for original portions, additions, and third-party components. This Agreement itself does not require those sharing a Modified Version to publish its source code, except where a third-party license requires otherwise.
+When sharing a Modified Version, clearly identify it as modified, identify who modified it, and describe the main changes. Do not present it as an official version or imply endorsement by the original author. Modifiers retain their respective rights in the additions they create and in which they hold rights. Before sharing, remove personal settings, backups, and other data unsuitable for public disclosure.
+
+5. Reservation of Rights
+
+Except for the rights expressly granted under this Agreement, all other rights are reserved by their respective rights holders. Providing source code does not waive copyright. This Agreement grants no right to use the author's name for promotional endorsement and transfers no rights in trademarks or other identifiers. User-created profiles and personal data do not transfer to the author through use of the Software.
+
+6. Third-Party Components
+
+Python, Tk, PyAutoGUI, Pillow, pystray, and other third-party software, runtime libraries, and assets are each subject to their respective licenses. This Agreement may not be used to restrict rights granted by third-party licenses, including debugging and reverse engineering permitted by law or a third-party license. This Agreement does not replace third-party license files. Distributors must independently comply with the relevant licenses, including applicable requirements for attribution, license texts, provision of source code, and modification, replacement, and debugging of libraries.
+
+7. Risks and Liability
+
+Use the Software only in environments where you are authorized to operate, and follow applicable law and the rules of the target application. Automated clicking may cause unintended actions, data loss, or account restrictions. Check click points, target windows, and stop conditions first, and keep necessary backups.
+To the extent permitted by applicable law, the Software is provided as is, with no guarantee of continued availability, freedom from errors, or fitness for a particular purpose. The rights holder is not liable, to the extent permitted by law, for losses arising from use of, inability to use, or modification of the Software. This section does not exclude or limit liability that cannot lawfully be excluded or limited, or affect mandatory protections, remedies, or consumer rights that users have under law.
+
+8. Termination and Its Effects
+
+If a user breaches this Agreement, the rights granted to that user under it terminate. The user must cease the relevant use, copying, and distribution except to the extent that those acts may continue under law or other authorization. Reinstatement requires the rights holder's written consent. Users may stop using the Software under this Agreement at any time. Termination does not affect rights, obligations, or claims already accrued before termination. Licenses obtained by other recipients who comply with this Agreement do not terminate as a result.
+
+9. Applicable Law and Dispute Resolution
+
+This Agreement does not designate in advance the law of a particular country or region. If a dispute arises, the applicable law is determined by the conflict-of-laws rules and other relevant provisions that the court with jurisdiction applies under law. This Agreement does not exclude mandatory provisions that must apply by law.
+In the event of a dispute concerning the formation, validity, interpretation, performance, or termination of this Agreement or related matters, the parties must first seek an amicable resolution through consultation. If consultation does not resolve it, either party may bring an action before a court with jurisdiction under law. This section does not establish exclusive jurisdiction or mandatory arbitration. Consultation does not prevent a party from seeking urgent relief or provisional protective measures under law, or taking steps necessary to meet statutory deadlines.
+
+10. Other Provisions
+
+Subsequent versions of this Agreement apply only to releases that expressly adopt them and do not retroactively alter licenses already granted for prior versions. To determine the licensing terms for a particular version, consult the license text accompanying that version.
+If any provision is invalid or unenforceable, the remaining provisions continue in effect to the extent permitted by law. Ownership of rights, third-party licenses, disclaimers, and limitations of liability continue to apply after termination in accordance with their nature.

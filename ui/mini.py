@@ -22,14 +22,17 @@ class Mini(tk.Toplevel):
         self.caption.bind("<ButtonRelease-1>", lambda e: self.place_clear(snap=True))
         controls = ttk.Frame(frame)
         controls.pack(fill="x")
-        self.toggle = ttk.Button(controls, command=app._toggle)
-        self.toggle.pack(side="left", expand=True, fill="x")
-        self.settings_btn = ttk.Button(controls, text="设置", width=6, command=app._preferences)
-        self.settings_btn.pack(side="left", padx=4)
-        ttk.Button(controls, text="展开", width=6, command=app._expand).pack(side="right")
-        self.panic_hint = ttk.Label(frame, width=36, anchor="center", justify="center",
-                                    wraplength=265, style="Muted.TLabel")
-        self.panic_hint.pack(fill="x", pady=(5, 0))
+        self.toggle = ttk.Button(controls, width=5, command=app._toggle)
+        self.toggle.pack(side="left", expand=True, fill="x", padx=2)
+        self.emergency_btn = ttk.Button(controls, width=5, command=app._emergency)
+        self.emergency_btn.pack(side="left", expand=True, fill="x", padx=2)
+        self.settings_btn = ttk.Button(controls, width=5, command=app._preferences)
+        self.settings_btn.pack(side="left", expand=True, fill="x", padx=2)
+        self.expand_btn = ttk.Button(controls, width=5, command=app._expand)
+        self.expand_btn.pack(side="left", expand=True, fill="x", padx=2)
+        for button, label in ((self.toggle, "启动或停止"), (self.emergency_btn, "紧急停止"),
+                              (self.settings_btn, "设置"), (self.expand_btn, "展开主窗口")):
+            hint(button, label)
         hint(self.caption, "拖动移动迷你窗，采集请展开并切换到高级模式")
         self.refresh()
         bounds = win.frame_rect(app.root)
@@ -88,10 +91,12 @@ class Mini(tk.Toplevel):
         if app.runner.busy:
             status += f" · {int(app.runner.elapsed)} 秒"
         self.caption.configure(text=f"{label[:10]}  {status}", wraplength=265)
-        key = win.show_key((app.keys.get("panic_hotkey") or "").strip())
-        self.panic_hint.configure(text=f"紧急停止  {key}" if key else "紧急停止快捷键未设置")
         self.settings_btn.configure(state="disabled" if app.runner.busy else "normal")
-        self.toggle.configure(text=app.start_btn.cget("text"), state=app.start_btn.cget("state"))
+        self.settings_btn.configure(image=app.icons["settings"])
+        self.expand_btn.configure(image=app.icons["expand"])
+        self.toggle.configure(image=app.icons["stop" if app.runner.busy else "play"],
+                              state=app.start_btn.cget("state"))
+        self.emergency_btn.configure(image=app.icons["emergency"], state=app.emergency_btn.cget("state"))
         self.update_idletasks()
         if self.winfo_ismapped() and old_size != (self.winfo_reqwidth(), self.winfo_reqheight()):
             win.align_window(self, win.frame_rect(self))
