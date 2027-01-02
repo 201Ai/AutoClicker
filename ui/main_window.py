@@ -61,13 +61,13 @@ def parse_fields(interval, loops, button):
     return parameters(float(interval), int(loops), button)
 
 
-def window_geometry(geo, area, minimum, border):
+def window_geometry(geo, area, minimum, border, *, preserve_width=False):
     match = re.fullmatch(r"(\d{1,5})x(\d{1,5})\+?(-?\d{1,6})\+(-?\d{1,6})", geo)
     left, top, right, bottom = area
     bw, bh = border
     if match:
         w, h, x, y = map(int, match.groups())
-        w = max(minimum[0], min(w, right-left-bw))
+        w = max(minimum[0], w if preserve_width else min(w, right-left-bw))
         h = max(minimum[1], min(h, bottom-top-bh))
         x = max(left, min(x, right-w-bw))
         y = max(top, min(y, bottom-h-bh))
@@ -317,7 +317,10 @@ class AutoClickerApp:
                 geo = re.sub(r"^[0-9]+x[0-9]+", f"{old_width}x{max(1, desired)}", geo)
             elif self.settings["view"] == "简洁":
                 geo = re.sub(r"^[0-9]+x[0-9]+", f"{minimum[0]}x{minimum[1]}", geo)
-            root.geometry(window_geometry(geo, area, minimum, (border_w, border_h)))
+            # A view switch starts from the current, already displayed client width.
+            # Applying the work-area limit again can subtract Windows' frame margin.
+            root.geometry(window_geometry(geo, area, minimum, (border_w, border_h),
+                                          preserve_width=table_size is not None))
         self._fit()
 
     def _check_size(self):

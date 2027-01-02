@@ -663,6 +663,22 @@ class TestUI(unittest.TestCase):
                 self.assertLessEqual(a.start_btn.winfo_rooty()+a.start_btn.winfo_height(),
                                      self.root.winfo_rooty()+self.root.winfo_height())
 
+    def test_point_table_width_at_work_area_edge(self):
+        a = self.gui
+        self.root.geometry("1100x900")
+        self.root.update()
+        width = self.root.winfo_width()
+        table_width = a.tree.winfo_width()
+        x, y = self.root.winfo_x(), self.root.winfo_y()
+        # Windows may already display a client width equal to the reported
+        # work area. A view switch must not subtract the frame margin again.
+        with patch.object(ac.win, "work_area", return_value=(x, y, x + width, y + 1400)):
+            for _ in range(2):
+                a._view()
+                self.root.update()
+                self.assertEqual(self.root.winfo_width(), width)
+                self.assertEqual(a.tree.winfo_width(), table_width)
+
     def test_editor_inputs_align(self):
         a = self.gui
         for selection in (("0",), ("0", "1")):
